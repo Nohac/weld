@@ -15,6 +15,7 @@ use weld_client::{ClientAdapterRegistration, ClientBufferUseId, ClientRuntimeAda
 use weld_output::OutputSettings;
 
 use crate::{
+    desktop_window::{DesktopWindow, DesktopWindowRequest},
     dmabuf::DmabufContext,
     input::{KeyboardRepeatMode, RawSeatEvent},
     output::{OutputConfiguration, OutputHead, OutputId, OutputScale},
@@ -410,6 +411,12 @@ pub enum CompositionDemand {
 
 /// Application policy, independent of whether the host renders locally.
 pub trait HostPolicy {
+    /// First publication enables the desktop window-management protocol.
+    fn take_desktop_windows(&mut self) -> Option<Vec<DesktopWindow>> {
+        None
+    }
+    /// Enqueues native switcher actions for policy validation and application.
+    fn request_desktop_windows(&mut self, _requests: Vec<DesktopWindowRequest>) {}
     /// Consume coalesced externally queued policy work after host wake dispatch.
     fn take_policy_wake(&mut self) -> bool {
         false

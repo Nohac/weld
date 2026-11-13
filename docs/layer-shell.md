@@ -86,8 +86,8 @@ focus loss; a pointer-observer regression test covers that path.
 ## Follow-ups
 
 Sway IPC provides binding-mode queries/events and tree/output queries used by
-Grimshot. Command execution and foreign-toplevel enumeration for Rofi window
-switching remain follow-ups. Rofi application launching is supported.
+Grimshot. Command execution remains a follow-up. Rofi application launching and
+native Wayland window switching are supported; switching does not use Sway IPC.
 Layer popup geometry applies the
 client's flip/slide/resize constraints against its output on initial configure
 and reposition. Bounds are converted to parent coordinates, including panel
@@ -121,8 +121,9 @@ committed transactions are bounded. Group creation, workspace creation/removal,
 deactivation and reassignment are not advertised as client capabilities.
 
 Waybar should use `ext/workspaces`, as the included example does; `sway/workspaces`
-requires Sway IPC. Rofi `drun` launches applications; its window switcher needs a
-separate foreign-toplevel protocol implementation.
+requires Sway IPC. Rofi `drun` launches applications; `rofi -show window` searches
+existing desktop windows through `wlr-foreign-toplevel-management-unstable-v1`.
+See [Window switching](window-switching.md) for inventory and activation policy.
 
 Regression checks:
 

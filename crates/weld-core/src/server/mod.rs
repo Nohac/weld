@@ -4,6 +4,7 @@ mod activation;
 mod adapter;
 mod capture;
 mod cursor;
+mod desktop_window;
 mod dmabuf;
 mod file_drag;
 mod gamma;
@@ -124,6 +125,7 @@ pub struct ServerState {
     layers: layer::LayerStore,
     pending_work_areas: HashMap<OutputId, crate::geometry::LogicalRect>,
     workspaces: workspace::WorkspaceProtocol,
+    desktop_windows: desktop_window::DesktopWindowProtocol,
     _xdg_decoration_state: XdgDecorationState,
     _cursor_shape_manager_state: CursorShapeManagerState,
     _pointer_gestures_state: PointerGesturesState,
@@ -390,6 +392,7 @@ impl ServerState {
             layers: layer::LayerStore::default(),
             pending_work_areas: HashMap::new(),
             workspaces: workspace::WorkspaceProtocol::default(),
+            desktop_windows: desktop_window::DesktopWindowProtocol::default(),
             gamma: gamma::GammaControl::default(),
             _xdg_decoration_state: xdg_decoration_state,
             _cursor_shape_manager_state: cursor_shape_manager_state,

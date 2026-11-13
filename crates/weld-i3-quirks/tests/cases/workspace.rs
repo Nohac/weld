@@ -1,5 +1,11 @@
 //! Workspace scenarios from i3 297, 503 and the explicit-command part of 176.
 use super::*;
+use weld_app::{
+    desktop_window::{DesktopWindowAction, DesktopWindowRequest, DesktopWindowRequests},
+    surface::{ClientToplevel, MappedSurface, SurfaceId},
+};
+use weld_window::{WindowManagementHold, desktop_protocol::DesktopWindowProtocolPlugin};
+
 use bevy::ecs::query::With;
 use indoc::indoc;
 use weld_app::output::OutputInfo;
@@ -893,4 +899,62 @@ fn explicit_workspace_destruction_readmits_surviving_windows() {
         );
     }
     assert!(app.world().resource::<FocusedWindow>().entity().is_some());
+}
+
+#[test]
+fn switcher_activation_reveals_workspace_then_selects_exact_occupant() {
+    let (mut app, _) = configured("", 1);
+    app.add_plugins((WorkspaceProtocolPlugin, DesktopWindowProtocolPlugin));
+    let first = window(&mut app, 101);
+    let surface = SurfaceId::for_test(101);
+    let client = app
+        .world_mut()
+        .spawn((
+            ClientToplevel { surface },
+            MappedSurface {
+                logical_size: Vec2::new(320.0, 240.0),
+                visual_size: Vec2::new(320.0, 240.0),
+                visual_offset: Vec2::ZERO,
+                opaque: true,
+                alpha_mode: Default::default(),
+            },
+            OccupiesWindow(first),
+        ))
+        .id();
+    // Focus history differs from the requested window: the switcher must not
+    // merely restore the workspace's most recently selected application.
+    let other = window(&mut app, 102);
+    focus(&mut app, other);
+    show(&mut app, "2");
+    let second = window(&mut app, 103);
+    let activate = |app: &mut App| {
+        app.world_mut()
+            .write_message(DesktopWindowRequests(vec![DesktopWindowRequest {
+                surface,
+                action: DesktopWindowAction::Activate,
+            }]));
+        app.update();
+    };
+    activate(&mut app);
+    assert_eq!(current(&app), "1");
+    assert_eq!(selected(&app), first);
+    show(&mut app, "2");
+    focus(&mut app, second);
+    app.world_mut()
+        .entity_mut(first)
+        .insert(WindowManagementHold);
+    activate(&mut app);
+    assert_eq!(
+        current(&app),
+        "2",
+        "unadmitted application must not reveal a workspace"
+    );
+    assert_eq!(selected(&app), second);
+    app.world_mut()
+        .entity_mut(first)
+        .remove::<WindowManagementHold>();
+    app.world_mut().entity_mut(client).remove::<MappedSurface>();
+    activate(&mut app);
+    assert_eq!(current(&app), "2", "unmapped occupant must not activate");
+    assert_eq!(selected(&app), second);
 }

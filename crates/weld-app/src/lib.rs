@@ -10,6 +10,7 @@ mod builder;
 pub mod client;
 pub mod cursor;
 pub mod debug;
+pub mod desktop_window;
 mod dmabuf;
 pub mod input;
 pub mod inspection;

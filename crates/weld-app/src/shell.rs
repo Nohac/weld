@@ -47,6 +47,9 @@ use bevy::{
 use crate::client::ClientAdapterCommandQueue;
 use crate::cursor::{CursorHostTracker, CursorPlugin, take_cursor_update};
 use crate::debug::{complete_capture, take_capture_request};
+use crate::desktop_window::{
+    DesktopWindow, DesktopWindowRequest, DesktopWindowRequests, DesktopWindows,
+};
 use crate::dmabuf::DmabufImporter;
 use crate::input::{
     ApplicationInputBuffer, InputBridgePlugin, InputOutputTarget, enqueue_application_input_batch,
@@ -1145,6 +1148,19 @@ impl HostPolicy for AppShell {
 
     fn update_output_topology(&mut self, outputs: &[OutputConfiguration]) {
         AppShell::update_output_topology(self, outputs);
+    }
+
+    fn take_desktop_windows(&mut self) -> Option<Vec<DesktopWindow>> {
+        self.app
+            .world_mut()
+            .get_resource_mut::<DesktopWindows>()?
+            .take()
+    }
+
+    fn request_desktop_windows(&mut self, requests: Vec<DesktopWindowRequest>) {
+        self.app
+            .world_mut()
+            .write_message(DesktopWindowRequests(requests));
     }
 
     fn take_desktop_workspaces(&mut self) -> Option<Vec<DesktopWorkspace>> {

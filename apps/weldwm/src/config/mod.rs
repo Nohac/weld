@@ -54,7 +54,10 @@ use weld_input::{
 use weld_ssd::{BorderRequest, SsdSettings};
 use weld_tile::{TileRequest, TileSystems};
 use weld_window::fullscreen::FullscreenRequest;
-use weld_window::{FocusedWindow, workspace_protocol::WorkspaceProtocolPlugin};
+use weld_window::{
+    FocusedWindow, desktop_protocol::DesktopWindowProtocolPlugin,
+    workspace_protocol::WorkspaceProtocolPlugin,
+};
 use weld_window_config::WindowPointerSettings;
 use weld_window_config::WorkspaceSettings;
 
@@ -120,6 +123,9 @@ impl Plugin for ConfigPlugin {
         }
         if !app.is_plugin_added::<WorkspaceProtocolPlugin>() {
             app.add_plugins(WorkspaceProtocolPlugin);
+        }
+        if !app.is_plugin_added::<DesktopWindowProtocolPlugin>() {
+            app.add_plugins(DesktopWindowProtocolPlugin);
         }
         weld_input::register_keyboard_settings(app);
         if !app.is_plugin_added::<GlobalShortcutPlugin>() {

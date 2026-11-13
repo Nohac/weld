@@ -10,6 +10,7 @@ mod backend;
 #[doc(hidden)]
 pub mod benchmark;
 pub mod cursor;
+pub mod desktop_window;
 pub mod dmabuf;
 mod gamma;
 pub mod geometry;

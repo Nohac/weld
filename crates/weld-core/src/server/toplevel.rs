@@ -1220,6 +1220,7 @@ fn window_resize_edge(edges: xdg_toplevel::ResizeEdge) -> Option<WindowResizeEdg
 impl OutputHandler for ServerState {
     fn output_bound(&mut self, output: Output, resource: WlOutput) {
         self.workspace_output_bound(output, resource);
+        self.refresh_desktop_windows();
     }
 }
 

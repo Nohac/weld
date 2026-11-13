@@ -6,6 +6,8 @@ mod activation_tests;
 mod clipboard_tests;
 #[path = "cursor_tests.rs"]
 mod cursor_tests;
+#[path = "desktop_window_tests.rs"]
+mod desktop_window_tests;
 #[path = "file_drag_tests.rs"]
 mod file_drag_tests;
 #[path = "gamma_tests.rs"]
@@ -79,6 +81,7 @@ struct Observer {
     input: input_seat_tests::Probe,
     selection: input_binding_tests::SelectionProbe,
     workspaces: workspace_tests::Probe,
+    desktop_windows: desktop_window_tests::Probe,
     activation: activation_tests::Probe,
     file_drag: file_drag_tests::Probe,
     layers: Option<
@@ -147,6 +150,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Observer {
                         name,
                     );
                     state.selection.seats.push(seat);
+                }
+                "zwlr_foreign_toplevel_manager_v1" => {
+                    state.desktop_windows.manager =
+                        Some(registry.bind(name, version.min(2), qh, ()));
                 }
                 "ext_workspace_manager_v1" => {
                     state.workspaces.manager = Some(registry.bind(name, 1, qh, ()));

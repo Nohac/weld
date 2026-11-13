@@ -341,6 +341,16 @@ impl<Event: 'static> NativeRuntime<Event> {
                     policy_dirty = true;
                 }
             }
+            let requests = self.state.data.server.take_desktop_window_requests();
+            if !requests.is_empty() {
+                if let Some(app) = integration.application() {
+                    app.request_desktop_windows(requests);
+                    policy_dirty = true;
+                }
+                if let Some((driver, _)) = integration.native() {
+                    driver.client_demand(CompositionDemand::Settle);
+                }
+            }
             for batch in self.state.data.server.take_workspace_activations() {
                 if let Some(app) = integration.application() {
                     app.activate_desktop_workspaces(batch);
@@ -454,6 +464,9 @@ pub(crate) fn apply_policy_requests<Event>(
         .data
         .server
         .suppress_local_modifiers(policy.suppressed_local_modifiers());
+    if let Some(windows) = policy.take_desktop_windows() {
+        state.data.server.publish_desktop_windows(windows);
+    }
     if let Some(workspaces) = policy.take_desktop_workspaces() {
         state.data.server.publish_workspaces(workspaces);
     }
