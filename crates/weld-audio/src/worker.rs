@@ -11,6 +11,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use weld_system::DescriptorReservation;
 
 #[derive(Clone, Default)]
 pub(crate) struct Failure(Arc<Mutex<Option<String>>>);
@@ -55,6 +56,7 @@ impl Worker {
     pub fn with_wake<R: 'static>(
         setup: impl FnOnce(&CoreRc, Failure) -> Result<(R, Option<WakeHandler>)> + Send + 'static,
     ) -> Result<Self> {
+        let reservation = DescriptorReservation::new("start audio worker", 32)?;
         let (stop, receiver) = pipewire::channel::channel();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let pending = wake_pending.clone();
@@ -99,6 +101,7 @@ impl Worker {
                             }
                         })
                         .register();
+                    drop(reservation);
                     mainloop.run();
                     worker_failure.check()
                 })();

@@ -13,7 +13,8 @@ use weld_access::AccessSession;
 use weld_app::{WeldApp, surface::ClientWindowMetadata, wake::PolicyWake};
 use weld_control::launch::{LaunchOptions, LaunchReceipt, LaunchRequest};
 use weld_core::runtime::launch::{
-    ApplicationLaunch, ClientLauncher, LaunchRejected, MAX_ATTRIBUTED_LAUNCHES,
+    ApplicationLaunch, ClientLauncher, LaunchLifetime, LaunchOwner, LaunchRejected,
+    MAX_ATTRIBUTED_LAUNCHES,
 };
 use weld_i3_quirks::workspace::I3WindowWorkspaceRequest;
 use weld_window::{
@@ -47,6 +48,12 @@ impl Launcher {
     pub(super) fn launch(&self, request: LaunchRequest) -> Result<LaunchReceipt> {
         request.options.validate()?;
         let attributed = !request.options.shared_display;
+        let policy_wake = self.policy.as_ref().map(|(_, wake)| wake.clone());
+        let owner = LaunchOwner::new(move || {
+            if let Some(wake) = &policy_wake {
+                let _ = wake.notify();
+            }
+        });
         let id = uuid::Uuid::new_v4().as_u64_pair().1 & 0xffff_ffff;
         let audio = (request.options.headless || request.options.private_audio)
             .then(|| weld_audio::PrivateOutput::new(id))
@@ -58,6 +65,7 @@ impl Launcher {
             sender
                 .try_send(LaunchMessage::Prepare(Preparation {
                     id,
+                    lifetime: owner.lifetime(),
                     options: request.options,
                     deadline: Instant::now() + Duration::from_secs(3),
                     reply,
@@ -83,6 +91,7 @@ impl Launcher {
             directory: request.directory,
             launch_id: attributed.then_some(id),
             audio,
+            lifetime: owner,
         });
         if attributed
             && result
@@ -103,13 +112,16 @@ impl Launcher {
     }
 }
 
+#[derive(Debug)]
 struct Preparation {
     id: u64,
+    lifetime: LaunchLifetime,
     options: LaunchOptions,
     deadline: Instant,
     reply: mpsc::SyncSender<Result<(), String>>,
 }
 
+#[derive(Debug)]
 enum LaunchMessage {
     Prepare(Preparation),
     Cancel(u64),
@@ -123,6 +135,7 @@ struct Launches(HashMap<u64, Arc<LaunchPolicy>>);
 
 pub(crate) struct LaunchPolicy {
     pub id: u64,
+    pub lifetime: LaunchLifetime,
     pub options: LaunchOptions,
     pub permit: Option<AccessSession>,
 }
@@ -168,6 +181,7 @@ fn prepare(
     focused: Res<FocusedWorkspace>,
     workspaces: Query<&Workspace>,
 ) {
+    launches.0.retain(|_, policy| !policy.lifetime.is_retired());
     let Ok(requests) = requests.0.lock() else {
         return;
     };
@@ -211,6 +225,7 @@ fn prepare(
                 request.id,
                 Arc::new(LaunchPolicy {
                     id: request.id,
+                    lifetime: request.lifetime,
                     options: request.options.clone(),
                     permit,
                 }),

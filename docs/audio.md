@@ -24,11 +24,13 @@ applications that select a different device explicitly, reuse an existing
 process, discard their environment, or access hardware directly can bypass them.
 Weld does not change the desktop's default device or volume.
 
-Private outputs follow the session-lifetime attributed launch listener. This
-allows delayed descendants to open audio after the original launcher exits.
-They close with their owning Weld session; the existing 256-launch limit also
-bounds private outputs. Capture/playback connections close when their last
-consumer or mapping is released.
+Private outputs follow the attributed launch's live context. Original children,
+connected Wayland clients, and descendants carrying `WELD_LAUNCH_CONTEXT` retain
+that context; completion releases its listener and private output, including both
+PipeWire worker threads. See [Native launch](native-launch.md) for descendant
+tracking and conservative handling of unreadable process state. Audio setup
+checks the shared descriptor budget before allocating channels or native objects.
+Capture/playback connections close when their last consumer or mapping is released.
 
 Recording audio is opt-in:
 

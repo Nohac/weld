@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+import contextlib
 import json
 import os
 import resource
@@ -20,6 +21,7 @@ import typer
 
 from dev.cli import command
 from dev.paths import ROOT
+from dev.private_pipewire import private_pipewire
 
 
 def wait_for(host, predicate, description, seconds=20):
@@ -30,10 +32,103 @@ def wait_for(host, predicate, description, seconds=20):
         time.sleep(0.05)
 
 
+def check_launch_lifecycle(host, ctl, run):
+    """Exercise real native launch ownership, PipeWire teardown, and descendants."""
+
+    def launch(*arguments):
+        return json.loads(
+            subprocess.check_output(
+                [*ctl, "launch", "--private-audio", "--", *arguments],
+                text=True,
+                timeout=10,
+            )
+        )
+
+    def retired(receipt):
+        return not (run / f"weld-run-{receipt['launch_id']}").exists()
+
+    def counts():
+        proc = Path(f"/proc/{host.pid}")
+        return len(list((proc / "fd").iterdir())), len(list((proc / "task").iterdir()))
+
+    warmup = launch(sys.executable, "-c", "pass")
+    wait_for(host, lambda: retired(warmup), "warmup launch retirement")
+    baseline_fds, baseline_threads = counts()
+    for batch in range(3):
+        receipts = [launch(sys.executable, "-c", "pass") for _ in range(4)]
+        wait_for(
+            host,
+            lambda: all(retired(item) for item in receipts),
+            "launch batch retirement",
+        )
+        wait_for(host, lambda: counts()[1] <= baseline_threads, "audio thread teardown")
+        fds, threads = counts()
+        assert fds <= baseline_fds, ("descriptors retained", batch, baseline_fds, fds)
+        print(
+            f"PASS launch batch {batch + 1}: {fds} descriptors, {threads} threads",
+            flush=True,
+        )
+
+    ready, stop = run / "descendant-ready", run / "descendant-stop"
+    script = (
+        "import os,time,pathlib; "
+        "pid=os.fork(); "
+        "os._exit(0) if pid else None; "
+        "os.setsid(); "
+        f"pathlib.Path({str(ready)!r}).touch(); "
+        "deadline=time.monotonic()+15; "
+        f"stop=pathlib.Path({str(stop)!r}); "
+        "exec('while not stop.exists() and time.monotonic()<deadline: time.sleep(0.05)')"
+    )
+    receipt = launch(sys.executable, "-c", script)
+    wait_for(host, ready.exists, "detached descendant")
+    time.sleep(3)
+    assert not retired(receipt), "retired while detached descendant was alive"
+    stop.touch()
+    wait_for(host, lambda: retired(receipt), "detached descendant retirement")
+    wait_for(host, lambda: counts()[1] <= baseline_threads, "descendant audio teardown")
+    assert counts()[0] <= baseline_fds, (baseline_fds, counts())
+    print(
+        "PASS delayed detached descendant retains and then releases launch resources",
+        flush=True,
+    )
+
+    limits = resource.prlimit(host.pid, resource.RLIMIT_NOFILE)
+    try:
+        resource.prlimit(host.pid, resource.RLIMIT_NOFILE, (128, limits[1]))
+        rejected = subprocess.run(
+            [*ctl, "launch", "--private-audio", "--", sys.executable, "-c", "pass"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert (
+            rejected.returncode != 0
+            and "file descriptor budget exhausted" in rejected.stderr
+        ), rejected
+        assert host.poll() is None, "low descriptor budget terminated host"
+    finally:
+        resource.prlimit(host.pid, resource.RLIMIT_NOFILE, limits)
+    recovered = launch(sys.executable, "-c", "pass")
+    wait_for(host, lambda: retired(recovered), "launch after descriptor pressure")
+    assert counts()[0] <= baseline_fds, (baseline_fds, counts())
+    print(
+        "PASS descriptor pressure rejects setup and host accepts launches after recovery",
+        flush=True,
+    )
+
+
 def main(
     nested: Annotated[bool, typer.Option("--nested")] = False,
     xwayland: Annotated[bool, typer.Option("--xwayland")] = False,
     no_build: Annotated[bool, typer.Option("--no-build")] = False,
+    lifecycle: Annotated[
+        bool,
+        typer.Option(
+            "--lifecycle",
+            help="Check launch/audio retirement with private headless Weld and hardware-free PipeWire",
+        ),
+    ] = False,
     file_drag_parent: Annotated[
         Path | None,
         typer.Option(
@@ -70,6 +165,8 @@ def main(
         ),
     ] = None,
 ):
+    if lifecycle and nested:
+        raise typer.BadParameter("lifecycle validation uses a private headless host")
     if (file_drag_parent or file_drag_owner) and not (
         nested and file_drag_parent and file_drag_owner
     ):
@@ -168,7 +265,9 @@ def main(
         str(display),
     ]
     print(f"Logs: {run}", flush=True)
-    with (run / "host.log").open("w") as log:
+    with contextlib.ExitStack() as fixtures, (run / "host.log").open("w") as log:
+        if lifecycle:
+            environment.update(fixtures.enter_context(private_pipewire(run)))
         host = subprocess.Popen(
             command,
             cwd=root,
@@ -185,6 +284,9 @@ def main(
                 seconds=45,
             )
             ctl = [str(root / "target/debug/weldctl"), "--session", str(display)]
+            if lifecycle:
+                check_launch_lifecycle(host, ctl, run)
+                return
             failed = subprocess.run(
                 [*ctl, "launch", "--", "/weld-probe-missing-executable"],
                 capture_output=True,

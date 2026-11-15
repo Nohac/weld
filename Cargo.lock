@@ -9593,6 +9593,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "weld-media",
+ "weld-system",
 ]
 
 [[package]]
@@ -9673,6 +9674,7 @@ dependencies = [
  "weld-input",
  "weld-input-config",
  "weld-output",
+ "weld-system",
  "wgpu",
  "winit",
  "x11-dl",
@@ -9969,6 +9971,7 @@ dependencies = [
  "weld-hoist-protocol",
  "weld-media",
  "weld-recording",
+ "weld-system",
 ]
 
 [[package]]
@@ -10065,6 +10068,14 @@ dependencies = [
  "weld-window",
  "weld-window-config",
  "xdg",
+]
+
+[[package]]
+name = "weld-system"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix 1.1.4",
 ]
 
 [[package]]

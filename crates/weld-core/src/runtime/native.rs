@@ -251,6 +251,13 @@ impl<Event: 'static> NativeRuntime<Event> {
                 || super::MAINTENANCE_INTERVAL,
                 |driver| driver.timeout(Instant::now()),
             );
+            if let Some(maintenance) = self
+                .launches
+                .as_ref()
+                .and_then(|launches| launches.maintenance_timeout())
+            {
+                timeout = timeout.min(maintenance);
+            }
             timeout = adapter_dispatch_timeout(&self.state.clients, timeout, Instant::now());
             if let Some(deadline) = self.state.data.server.file_drag_timeout(Instant::now()) {
                 timeout = timeout.min(deadline);

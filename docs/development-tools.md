@@ -37,6 +37,13 @@ Nested/interactive checks retain their existing presentation requirements;
 launch any compositor or access a GPU. `paced-render` is explicitly a performance
 workflow and builds its benchmark in the release profile.
 
+`uv run check-control-launch --lifecycle` verifies repeated attributed launches
+with private audio, descriptor/thread recovery, and a detached descendant that
+outlives its launcher. It starts its own hardware-free PipeWire server and a
+SHM-only headless Weld host. It does not use the desktop audio server or GPU.
+Use `--no-build` after building `weldwm` and `weldctl`; logs stay under
+`target/validation/control-launch-*`.
+
 The portal fixture uses native PyGObject/GStreamer from the development
 installation rather than installing native GI packages into uv. Set
 `WELD_TEST_PORTAL_PYTHON` explicitly when needed; otherwise it finds `python3`

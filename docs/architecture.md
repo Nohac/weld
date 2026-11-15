@@ -23,11 +23,19 @@ The runtime responsibilities are:
   into a stereo track. See [Application audio](audio.md) for routing, limits,
   platform support, timing, and validation.
 
+- `weld-system` owns process-wide descriptor admission shared by native launch,
+  audio workers, recording, and Vulkan setup. Reservations account for concurrent
+  construction and preserve host-servicing headroom under the current soft limit.
+
 - Attributed launches split native process/socket ownership from admission policy.
   `weld-core` accepts launch listeners into the existing Smithay display and stamps
   host-local metadata before surface admission. The distribution resolves launch
   intent through a bounded policy channel before spawning, retains workspace and
   owner metadata, and grants control through the existing remote-control owner.
+  A native launch owner releases its socket and private audio after the original
+  child, attributed connections, and inherited-identity descendants finish.
+  Retirement wakes policy to discard the admission record. Process inspection
+  runs on a background worker and conservatively retains inconclusive contexts.
   `WindowManagementHold` keeps headless applications outside local managers;
   peek admits them without transferring viewport ownership. `WindowDismissOnClose`
   routes local close to a dismissal event, preserving the application. See

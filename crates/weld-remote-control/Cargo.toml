@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+weld-system.workspace = true
 weld-audio.workspace = true
 anyhow.workspace = true
 base64 = "0.22"

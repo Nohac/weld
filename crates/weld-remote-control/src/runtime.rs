@@ -30,6 +30,7 @@ use weld_hoist_core::{
     SourceRelayAdapter, view::SourceViews, view_input::ViewInput,
 };
 use weld_hoist_protocol::{DestinationEnvelope, DestinationMessage};
+use weld_system::DescriptorReservation;
 
 mod cursor;
 
@@ -473,6 +474,7 @@ impl Adapter {
                     }
                 }
                 self.recordings.ensure_capacity()?;
+                let _reservation = DescriptorReservation::new("start recording", 64)?;
                 let backend = self.capture.recording_backend(options.codec.into())?;
                 let id = uuid::Uuid::new_v4().simple().to_string();
                 let include_audio = options.include_audio;

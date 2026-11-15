@@ -10,6 +10,8 @@ pub(crate) mod native;
 pub use assembly::probe as presentation_probe;
 pub use assembly::{HostRuntime, RuntimeOptions};
 
+use weld_system::DescriptorReservation;
+
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -17,6 +19,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -134,12 +140,25 @@ struct ChildLaunchContext<'a> {
     attributed_socket: Option<&'a OsStr>,
     launch_id: Option<u64>,
     audio: Option<&'a weld_audio::PrivateOutput>,
+    activity: Option<&'a launch::LaunchActivity>,
 }
 
 #[derive(Default)]
 pub(crate) struct ChildProcesses {
-    processes: Vec<Child>,
+    processes: Vec<TrackedChild>,
     pub(crate) environment: Vec<(OsString, OsString)>,
+}
+
+struct TrackedChild {
+    process: Child,
+    alive: Option<Arc<AtomicBool>>,
+}
+impl Drop for TrackedChild {
+    fn drop(&mut self) {
+        if let Some(alive) = &self.alive {
+            alive.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl ChildProcesses {
@@ -178,6 +197,7 @@ impl ChildProcesses {
     pub(crate) fn reap(&mut self) {
         self.processes.retain_mut(|process| {
             process
+                .process
                 .try_wait()
                 .map(|status| status.is_none())
                 .unwrap_or(true)
@@ -203,6 +223,7 @@ impl ChildProcesses {
     ) -> Result<u32> {
         let _launch_span =
             tracing::trace_span!(target: crate::PROFILE_TARGET, "host_launch_client").entered();
+        let _reservation = DescriptorReservation::new("launch application", 32)?;
         let mut command = Command::new(program);
         command.args(arguments);
         if let Some(directory) = launch.directory {
@@ -224,6 +245,7 @@ impl ChildProcesses {
             command.envs(audio.environment());
         }
         if let Some(id) = launch.launch_id {
+            command.env(launch::lifetime::CONTEXT_ENV, launch::lifetime::context(id));
             weld_audio::attribute_launch(&mut command, id)?;
         }
         let child = command
@@ -236,7 +258,14 @@ impl ChildProcesses {
             "launched Wayland client"
         );
         let process_id = child.id();
-        self.processes.push(child);
+        let alive = launch.activity.map(|activity| {
+            activity.start_process(child.id());
+            activity.root_alive.clone()
+        });
+        self.processes.push(TrackedChild {
+            process: child,
+            alive,
+        });
         Ok(process_id)
     }
 }

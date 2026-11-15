@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+weld-system.workspace = true
 anyhow.workspace = true
 pipewire = { version = "0.10.1", features = ["v0_3_65"] }
 rustix = { workspace = true, features = ["time"] }

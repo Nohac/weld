@@ -86,12 +86,33 @@ sessions too. Workspace placement and automatic control require the window-manag
 distribution. Attribution authenticates the listening endpoint, within same-user
 administrative authority; it does not isolate processes from other same-user tools.
 
-Launch sockets and policies last until the host session ends so delayed descendants
-can connect. Each session accepts up to 256 attributed launch contexts. Failed
-native spawns remove their socket immediately and retire their prepared policy.
-An ambiguous host-reply timeout retains attribution for inspection. Host shutdown
-removes the launch listeners. Exact process-tree supervision and explicit early
-retirement are future lifecycle work.
+Launch sockets, private audio outputs, and admission policies follow the live
+launch context. The host retains them while its original child is running, any
+attributed Wayland connection remains, or a same-user descendant carries the
+inherited `WELD_LAUNCH_CONTEXT` environment value. A background monitor scans
+`/proc` after the original child and connections are gone; two consecutive
+one-second observations without descendants permit retirement. This supports
+forked, reparented, and detached helpers without relying on the launcher's PID.
+Helpers that clear their environment must preserve this value to keep an idle
+launch context alive before connecting. Unreadable processes that predate a launch
+cannot be its descendants and do not block cleanup. Later unreadable processes
+conservatively retain potentially related contexts; other scan failures retain
+contexts and log a warning. This is association, not process isolation.
+
+Each session accepts up to 256 concurrently live attributed launch contexts.
+Retirement returns that capacity and ends the policy's access session after its
+last window owner releases it. Failed or expired native spawns release their
+prepared policy, including when the caller has already timed out. An ambiguous
+host-reply timeout keeps a successfully spawned launch tracked normally. Host
+shutdown removes all remaining launch listeners.
+
+Native setup also checks the process's current descriptor count and soft
+`RLIMIT_NOFILE`, retaining 128 descriptors of headroom for host servicing. Launch,
+audio-worker, recording, and compositor/device setup reserve conservative budgets
+while in progress, including concurrent setup on other threads. Exhausted budgets
+return an error before entering native setup. This admission check does not raise
+limits and cannot guarantee allocations by unrelated libraries or concurrent
+client buffer imports; those operations still need ordinary error handling.
 
 The native request queue holds at most 32 launches and services eight per host
 turn. Requests expire after five seconds before dispatch. Spawn failures return

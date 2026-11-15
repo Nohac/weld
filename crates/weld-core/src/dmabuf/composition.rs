@@ -1,5 +1,7 @@
 //! GPU composition into reusable DMA-BUF targets for encoded presentation.
 
+use weld_system::DescriptorReservation;
+
 use std::{
     collections::{HashMap, HashSet},
     fs::OpenOptions,
@@ -88,6 +90,7 @@ pub struct SourceCompositor {
 
 impl SourceCompositor {
     pub fn new(render_node: &Path) -> Result<Self> {
+        let _reservation = DescriptorReservation::new("create source compositor", 64)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)

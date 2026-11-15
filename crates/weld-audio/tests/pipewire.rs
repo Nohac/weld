@@ -247,3 +247,37 @@ fn launch_environment_routes_native_and_pulse_clients() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a running PipeWire session; creates only private sinks"]
+fn repeated_private_outputs_release_descriptors_and_worker_threads() -> Result<()> {
+    let descriptors =
+        || -> std::io::Result<usize> { Ok(std::fs::read_dir("/proc/self/fd")?.count()) };
+    let threads =
+        || -> std::io::Result<usize> { Ok(std::fs::read_dir("/proc/self/task")?.count()) };
+    // Warm up process-wide PipeWire initialization before measuring ownership.
+    drop(PrivateOutput::new(0xfeed0000)?);
+    let initial_descriptors = descriptors()?;
+    let initial_threads = threads()?;
+    for id in 1..=8 {
+        let output = PrivateOutput::new(0xfeed0000 + id)?;
+        ensure!(
+            threads()? > initial_threads,
+            "private output did not start workers"
+        );
+        drop(output);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while threads()? > initial_threads && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(
+        threads()? <= initial_threads,
+        "private output threads survived teardown"
+    );
+    ensure!(
+        descriptors()? <= initial_descriptors,
+        "private output descriptors survived teardown"
+    );
+    Ok(())
+}

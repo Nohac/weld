@@ -11,6 +11,7 @@ use smithay::{
     utils::DeviceFd,
 };
 use tracing::{info, warn};
+use weld_system::DescriptorReservation;
 
 /// One plain DRM format and modifier pair importable by Weld's wgpu device.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -86,6 +87,7 @@ pub fn request_weld_device(
     adapter: &wgpu::Adapter,
     label: &'static str,
 ) -> Result<(wgpu::Device, wgpu::Queue, Option<DmabufCapabilities>)> {
+    let _reservation = DescriptorReservation::new("create Vulkan device", 64)?;
     let Some(capabilities) = discover_capabilities(adapter)? else {
         warn!("linux-dmabuf unavailable on the selected Vulkan adapter; retaining the SHM path");
         let descriptor = wgpu::DeviceDescriptor {

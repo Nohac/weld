@@ -8,6 +8,7 @@ members = [
   "crates/weld-input-config",
   "crates/weld-tile-config",
   "crates/weld-audio",
+  "crates/weld-system",
   "crates/weld-svg",
   "crates/weld-session",
   "crates/weld-accessibility",
@@ -60,6 +61,7 @@ weld-access = { path = "crates/weld-access" }
 weld-accessibility = { path = "crates/weld-accessibility" }
 weld-app = { path = "crates/weld-app" }
 weld-audio = { path = "crates/weld-audio" }
+weld-system = { path = "crates/weld-system" }
 weld-client = { path = "crates/weld-client" }
 weld-config = { path = "crates/weld-config" }
 weld-control = { path = "crates/weld-control" }

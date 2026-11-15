@@ -9,6 +9,7 @@ profiling-tracy = []
 test-support = ["weld-client/test-support"]
 
 [dependencies]
+weld-system.workspace = true
 weld-input-config.workspace = true
 weld-audio.workspace = true
 anyhow.workspace = true

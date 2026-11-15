@@ -49,12 +49,12 @@ fn prepare_launch(app: &mut App, sender: &mpsc::SyncSender<LaunchMessage>, optio
     let (reply, response) = mpsc::sync_channel(1);
     sender
         .try_send(LaunchMessage::Prepare(Preparation {
+            lifetime: Default::default(),
             id: 17,
             options,
             deadline: Instant::now() + Duration::from_secs(3),
             reply,
         }))
-        .ok()
         .expect("request");
     app.update();
     response.try_recv().expect("reply").expect("prepared");
@@ -318,16 +318,14 @@ fn rejected_launch_retires_its_policy_and_expired_preparation_never_grants() {
         .permit
         .clone()
         .expect("permit");
-    sender
-        .try_send(LaunchMessage::Cancel(17))
-        .ok()
-        .expect("cancel");
+    sender.try_send(LaunchMessage::Cancel(17)).expect("cancel");
     app.update();
     assert!(!permit.is_authorized());
     assert!(app.world().resource::<Launches>().0.is_empty());
     let (reply, response) = mpsc::sync_channel(1);
     sender
         .try_send(LaunchMessage::Prepare(Preparation {
+            lifetime: Default::default(),
             id: 18,
             options: LaunchOptions {
                 control: true,
@@ -336,7 +334,6 @@ fn rejected_launch_retires_its_policy_and_expired_preparation_never_grants() {
             deadline: Instant::now(),
             reply,
         }))
-        .ok()
         .expect("expired request");
     app.update();
     assert!(response.try_recv().expect("reply").is_err());
@@ -394,4 +391,27 @@ fn persistent_match_keeps_its_frame_and_unrelated_replacement_clears_launch_iden
     app.update();
     assert_eq!(map(&mut app, 3, None), slot);
     assert!(app.world().get::<WindowLaunch>(slot).is_none());
+}
+
+#[test]
+fn retired_native_launch_releases_policy_and_allows_another_launch() {
+    let (mut app, sender) = fixture();
+    let owner = LaunchOwner::default();
+    let (reply, response) = mpsc::sync_channel(1);
+    sender
+        .try_send(LaunchMessage::Prepare(Preparation {
+            id: 17,
+            lifetime: owner.lifetime(),
+            options: LaunchOptions::default(),
+            deadline: Instant::now() + Duration::from_secs(3),
+            reply,
+        }))
+        .expect("prepare");
+    app.update();
+    response.try_recv().expect("reply").expect("prepared");
+    assert!(app.world().resource::<Launches>().0.contains_key(&17));
+    drop(owner);
+    app.update();
+    assert!(!app.world().resource::<Launches>().0.contains_key(&17));
+    prepare_launch(&mut app, &sender, LaunchOptions::default());
 }

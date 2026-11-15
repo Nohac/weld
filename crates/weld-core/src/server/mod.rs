@@ -681,6 +681,7 @@ struct ClientState {
     compositor_state: CompositorClientState,
     id: ClientId,
     launch_id: Option<u64>,
+    launch_connection: Option<crate::runtime::launch::LaunchConnection>,
 }
 
 impl ClientState {
@@ -689,6 +690,7 @@ impl ClientState {
             compositor_state: CompositorClientState::default(),
             id,
             launch_id: None,
+            launch_connection: None,
         }
     }
 }
@@ -697,6 +699,9 @@ impl ClientData for ClientState {
     fn initialized(&self, _client_id: WaylandClientId) {}
 
     fn disconnected(&self, _client_id: WaylandClientId, reason: DisconnectReason) {
+        if let Some(connection) = &self.launch_connection {
+            connection.disconnect();
+        }
         debug!(?reason, "Wayland client disconnected");
     }
 }

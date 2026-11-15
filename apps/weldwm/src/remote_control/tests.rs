@@ -268,6 +268,7 @@ fn controlled_launch_is_authorized_once_and_global_revoke_covers_delayed_windows
     let (mut app, _adapter) = fixture();
     let (_, window) = occupant(&mut app, 901);
     let policy = Arc::new(LaunchPolicy {
+        lifetime: Default::default(),
         id: 17,
         options: weld_control::launch::LaunchOptions {
             control: true,

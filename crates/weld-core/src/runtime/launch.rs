@@ -15,11 +15,15 @@ use crate::{
 };
 
 use super::ChildProcesses;
+pub(super) mod lifetime;
+use lifetime::LaunchMonitor;
+pub(crate) use lifetime::{LaunchActivity, LaunchConnection};
+pub use lifetime::{LaunchLifetime, LaunchOwner};
 
 const CAPACITY: usize = 32;
 const DISPATCH_LIMIT: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Session-lifetime listeners retained for delayed launch descendants.
+/// Maximum concurrently live attributed launch contexts.
 pub const MAX_ATTRIBUTED_LAUNCHES: usize = 256;
 
 /// The host knows that this request did not start a process.
@@ -42,6 +46,7 @@ pub struct ApplicationLaunch {
     /// Host-local connection attribution for this launch and its descendants.
     pub launch_id: Option<u64>,
     pub audio: Option<weld_audio::PrivateOutput>,
+    pub lifetime: LaunchOwner,
 }
 
 impl ApplicationLaunch {
@@ -55,6 +60,7 @@ impl ApplicationLaunch {
     }
 }
 
+#[derive(Debug)]
 struct PendingLaunch {
     request: ApplicationLaunch,
     deadline: Instant,
@@ -110,11 +116,13 @@ pub struct LaunchRequests {
     receiver: Receiver<PendingLaunch>,
     wake: ClientRuntimeNotifier,
     source: ClientRuntimeWakeSource,
+    monitor: LaunchMonitor,
 }
 
 /// Creates an idle, bounded launch channel and its host wake source.
 pub fn launch_channel() -> std::io::Result<(ClientLauncher, LaunchRequests)> {
     let (wake, source) = client_runtime_notifier()?;
+    let monitor = LaunchMonitor::new(wake.clone())?;
     let (sender, receiver) = mpsc::sync_channel(CAPACITY);
     Ok((
         ClientLauncher {
@@ -125,6 +133,7 @@ pub fn launch_channel() -> std::io::Result<(ClientLauncher, LaunchRequests)> {
             receiver,
             wake,
             source,
+            monitor,
         },
     ))
 }
@@ -136,6 +145,7 @@ impl LaunchRequests {
                 receiver: self.receiver,
                 wake: self.wake,
                 listeners: Vec::new(),
+                monitor: self.monitor,
             },
             self.source,
         )
@@ -145,18 +155,28 @@ impl LaunchRequests {
 pub(super) struct LaunchQueue {
     receiver: Receiver<PendingLaunch>,
     wake: ClientRuntimeNotifier,
-    listeners: Vec<(
-        u64,
-        calloop::RegistrationToken,
-        Option<weld_audio::PrivateOutput>,
-    )>,
+    listeners: Vec<ActiveLaunch>,
+    monitor: LaunchMonitor,
+}
+
+struct ActiveLaunch {
+    id: u64,
+    token: calloop::RegistrationToken,
+    activity: LaunchActivity,
+    _lifetime: LaunchOwner,
+    _audio: Option<weld_audio::PrivateOutput>,
 }
 
 impl LaunchQueue {
     pub(super) fn shutdown(&mut self, handle: &calloop::LoopHandle<'static, ServerState>) {
-        for (_, token, _) in self.listeners.drain(..) {
-            handle.remove(token);
+        for launch in self.listeners.drain(..) {
+            self.monitor.remove(launch.id);
+            handle.remove(launch.token);
         }
+    }
+
+    pub(super) fn maintenance_timeout(&self) -> Option<Duration> {
+        (!self.listeners.is_empty()).then_some(Duration::from_secs(1))
     }
 
     pub(super) fn service(
@@ -165,20 +185,37 @@ impl LaunchQueue {
         server: &ServerState,
         handle: &calloop::LoopHandle<'static, ServerState>,
     ) {
+        for id in self.monitor.retired.try_iter() {
+            if let Some(index) = self
+                .listeners
+                .iter()
+                .position(|launch| launch.id == id && launch.activity.retirement_ready())
+            {
+                let launch = self.listeners.swap_remove(index);
+                handle.remove(launch.token);
+                self.monitor.remove(id);
+            }
+        }
         let mut listeners = std::mem::take(&mut self.listeners);
         self.dispatch(|request| {
+            let activity = LaunchActivity::default();
             let listener = if let Some(id) = request.launch_id {
                 ensure!(
                     listeners.len() < MAX_ATTRIBUTED_LAUNCHES,
                     "session launch socket limit reached ({MAX_ATTRIBUTED_LAUNCHES})"
                 );
                 ensure!(
-                    !listeners.iter().any(|(existing, _, _)| *existing == id),
+                    !listeners.iter().any(|existing| existing.id == id),
                     "launch identity already exists"
                 );
                 Some((
                     id,
-                    crate::server::launch::listen(handle, &server.socket_name, id)?,
+                    crate::server::launch::listen(
+                        handle,
+                        &server.socket_name,
+                        id,
+                        activity.clone(),
+                    )?,
                 ))
             } else {
                 None
@@ -192,11 +229,19 @@ impl LaunchQueue {
                     attributed_socket: listener.as_ref().map(|(_, (name, _))| name.as_os_str()),
                     audio: request.audio.as_ref(),
                     launch_id: request.launch_id,
+                    activity: request.launch_id.map(|_| &activity),
                 },
             );
             if let Some((id, (_, token))) = listener {
                 if result.is_ok() {
-                    listeners.push((id, token, request.audio));
+                    self.monitor.add(id, activity.clone());
+                    listeners.push(ActiveLaunch {
+                        id,
+                        token,
+                        activity,
+                        _lifetime: request.lifetime,
+                        _audio: request.audio,
+                    });
                 } else {
                     handle.remove(token);
                 }
@@ -234,6 +279,7 @@ mod tests {
         ApplicationLaunch {
             launch_id: None,
             audio: None,
+            lifetime: LaunchOwner::default(),
             program: "example-app".into(),
             arguments: vec!["argument with spaces".into()],
             directory: "/tmp".into(),
@@ -253,7 +299,6 @@ mod tests {
                     deadline: Instant::now() + REQUEST_TIMEOUT,
                     reply,
                 })
-                .ok()
                 .expect("enqueue");
             queue.dispatch(|launch| {
                 assert_eq!(launch.arguments, [OsString::from("argument with spaces")]);
@@ -285,7 +330,6 @@ mod tests {
                     deadline: Instant::now(),
                     reply,
                 })
-                .ok()
                 .expect("enqueue");
             replies.push(response);
         }
@@ -320,7 +364,6 @@ mod tests {
                     deadline: Instant::now() + REQUEST_TIMEOUT,
                     reply,
                 })
-                .ok()
                 .expect("enqueue");
         }
         assert!(

@@ -7,11 +7,13 @@ use calloop::{LoopHandle, RegistrationToken};
 use smithay::wayland::socket::ListeningSocketSource;
 
 use super::{ClientState, ServerState};
+use crate::runtime::launch::LaunchActivity;
 
 pub(crate) fn listen(
     handle: &LoopHandle<'static, ServerState>,
     session: &std::ffi::OsStr,
     launch: u64,
+    activity: LaunchActivity,
 ) -> Result<(OsString, RegistrationToken)> {
     let name = std::path::Path::new(session).with_file_name(format!("weld-run-{launch:08x}"));
     let listener = ListeningSocketSource::with_name(
@@ -36,6 +38,7 @@ pub(crate) fn listen(
             };
             let mut data = ClientState::new(id);
             data.launch_id = Some(launch);
+            data.launch_connection = Some(activity.connect());
             if let Err(error) = server.display_handle.insert_client(stream, Arc::new(data)) {
                 tracing::warn!(%error, "launch connection rejected");
             }
