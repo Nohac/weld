@@ -289,6 +289,8 @@ pub enum SurfaceAction {
         fullscreen: bool,
     },
     SetOutputs {
+        /// Global logical origin of the client window geometry.
+        geometry_origin: (i32, i32),
         surface: SurfaceId,
         outputs: Vec<crate::output::OutputId>,
         preferred: Option<crate::output::OutputId>,

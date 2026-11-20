@@ -442,6 +442,8 @@ pub enum ClientSurfaceRequestKind {
         fullscreen: bool,
     },
     SetOutputs {
+        /// Global logical origin of the client window geometry.
+        geometry_origin: (i32, i32),
         outputs: Vec<ClientOutputId>,
         preferred: Option<ClientOutputId>,
         preferred_scale_120: Option<u32>,

@@ -601,7 +601,10 @@ impl ServerState {
                     );
                 }
                 ClientSurfaceRequestKind::SetOutputs {
-                    outputs, preferred, ..
+                    outputs,
+                    preferred,
+                    geometry_origin,
+                    ..
                 } => {
                     let outputs = outputs
                         .into_iter()
@@ -611,6 +614,7 @@ impl ServerState {
                         request.surface,
                         &outputs,
                         preferred.map(|output| OutputId::new(output.raw())),
+                        geometry_origin,
                     );
                 }
                 ClientSurfaceRequestKind::SetPreferredScale { scale_120 } => {

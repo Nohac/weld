@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use smithay::{
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::Transform,
+    utils::{Logical, Rectangle, Transform},
     wayland::{
         compositor::{send_surface_state, with_states},
         fractional_scale::with_fractional_scale,
@@ -27,6 +27,22 @@ pub(crate) struct ServerOutputDefinition {
     pub(crate) metrics: OutputMetrics,
     pub(crate) logical_position: (i32, i32),
     pub(crate) primary: bool,
+}
+
+impl super::ServerOutput {
+    pub(super) fn logical_bounds(&self) -> Rectangle<i32, Logical> {
+        let size = self
+            .metrics
+            .mode()
+            .size
+            .to_f64()
+            .to_logical(self.metrics.scale_factor())
+            .to_i32_round();
+        Rectangle::new(
+            self.logical_position.into(),
+            self.native.current_transform().transform_size(size),
+        )
+    }
 }
 
 impl OutputDescriptor {

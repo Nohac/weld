@@ -1356,12 +1356,14 @@ fn client_request(action: SurfaceAction) -> ClientRequest {
         }),
         SurfaceAction::SetOutputs {
             surface,
+            geometry_origin,
             outputs,
             preferred,
             preferred_scale_120,
         } => ClientRequest::Surface(ClientSurfaceRequest {
             surface,
             kind: ClientSurfaceRequestKind::SetOutputs {
+                geometry_origin,
                 outputs: outputs
                     .into_iter()
                     .map(|output| ClientOutputId::new(output.raw()))

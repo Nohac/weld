@@ -463,19 +463,25 @@ impl Fixture {
     }
 
     fn buffer(&self) -> wl_buffer::WlBuffer {
+        self.sized_buffer(2, 2)
+    }
+
+    fn sized_buffer(&self, width: i32, height: i32) -> wl_buffer::WlBuffer {
+        let stride = width * 4;
+        let bytes = stride * height;
         let mut file = File::from(memfd_create("output-test", MemfdFlags::CLOEXEC).expect("memfd"));
-        file.write_all(&[0x80; 16]).expect("pixels");
+        file.write_all(&vec![0x80; bytes as usize]).expect("pixels");
         let pool = self.observer.shm.as_ref().expect("shm").create_pool(
             file.as_fd(),
-            16,
+            bytes,
             &self.queue.handle(),
             (),
         );
         let buffer = pool.create_buffer(
             0,
-            2,
-            2,
-            8,
+            width,
+            height,
+            stride,
             wl_shm::Format::Xrgb8888,
             &self.queue.handle(),
             (),
@@ -713,12 +719,75 @@ fn tiled_configures_override_client_limits_and_restore_them_when_floating() {
 
 #[test]
 #[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
+fn application_popups_follow_the_anchor_output_and_parent_geometry() {
+    let mut f = Fixture::new();
+    let left = OutputId::new(1);
+    let right = OutputId::new(2);
+    f.server.update_output_metrics(
+        right,
+        OutputMetrics::new(800, 600, OutputScale::new(2.0).expect("scale")).expect("metrics"),
+        (800, 0),
+    );
+    let root = f.surface(111);
+    let (id, root_xdg) = f.toplevel(&root);
+    root.attach(Some(&f.sized_buffer(420, 100)), 0, 0);
+    root.commit();
+    f.sync();
+    // The anchor is on the 400x300 logical output even though the window prefers the left one.
+    f.server
+        .set_toplevel_outputs(id, &[left, right], Some(left), (780, 200));
+    let shell = f.observer.shell.clone().expect("xdg shell");
+    let positioner = shell.create_positioner(&f.queue.handle(), ());
+    positioner.set_size(120, 100);
+    positioner.set_anchor_rect(405, 85, 10, 10);
+    positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
+    positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+    positioner.set_constraint_adjustment(
+        xdg_positioner::ConstraintAdjustment::FlipX | xdg_positioner::ConstraintAdjustment::FlipY,
+    );
+    let popup = f.surface(112);
+    let popup_xdg = shell.get_xdg_surface(&popup, &f.queue.handle(), ());
+    let role = popup_xdg.get_popup(Some(&root_xdg), &positioner, &f.queue.handle(), ());
+    popup.commit();
+    f.sync();
+    assert_eq!(
+        f.observer.popup_configures.last(),
+        Some(&(285, -15, 120, 100))
+    );
+    popup.attach(Some(&f.sized_buffer(120, 100)), 0, 0);
+    popup.commit();
+    f.sync();
+
+    let submenu = f.surface(113);
+    let submenu_xdg = shell.get_xdg_surface(&submenu, &f.queue.handle(), ());
+    positioner.set_anchor_rect(110, 5, 5, 5);
+    positioner.set_size(80, 50);
+    submenu_xdg.get_popup(Some(&popup_xdg), &positioner, &f.queue.handle(), ());
+    submenu.commit();
+    f.sync();
+    assert_eq!(f.observer.popup_configures.last(), Some(&(30, 10, 80, 50)));
+
+    // A move leaves membership unchanged but changes which side has room.
+    f.server
+        .set_toplevel_outputs(id, &[left, right], Some(left), (500, 200));
+    positioner.set_anchor_rect(405, 85, 10, 10);
+    positioner.set_size(120, 100);
+    role.reposition(&positioner, 1);
+    f.sync();
+    assert_eq!(
+        f.observer.popup_configures.last(),
+        Some(&(415, -15, 120, 100))
+    );
+}
+
+#[test]
+#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn output_assignment_follows_attached_subtrees_and_scale_changes() {
     let mut f = Fixture::new();
     let parent = f.surface(1);
     let (id, parent_xdg) = f.toplevel(&parent);
     f.server
-        .set_toplevel_outputs(id, &[OutputId::new(2)], Some(OutputId::new(2)));
+        .set_toplevel_outputs(id, &[OutputId::new(2)], Some(OutputId::new(2)), (0, 0));
     f.sync();
     f.assert_output(1, "test-2", 240);
 
@@ -750,7 +819,7 @@ fn output_assignment_follows_attached_subtrees_and_scale_changes() {
     assert_eq!(f.observer.surfaces[&3].fractional_scale, 180);
     // No buffer/map transition is needed for a topology or preferred-scale update.
     f.server
-        .set_toplevel_outputs(id, &[OutputId::new(1)], Some(OutputId::new(1)));
+        .set_toplevel_outputs(id, &[OutputId::new(1)], Some(OutputId::new(1)), (0, 0));
     f.sync();
     for surface in [1, 2, 3, 4] {
         f.assert_output(surface, "test-1", 180);

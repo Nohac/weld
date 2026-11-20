@@ -792,6 +792,7 @@ fn derive_window_output_intersections(
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct PublishedOutputMembership {
+    geometry_origin: (i32, i32),
     outputs: Vec<OutputId>,
     preferred: Option<OutputId>,
     preferred_scale_120: Option<u32>,
@@ -806,37 +807,47 @@ struct PublishedOutputMemberships {
 }
 
 fn publish_window_output_memberships(
-    windows: Query<(Entity, &WindowOutputIntersections, &WindowPreferredOutput)>,
+    windows: Query<(
+        Entity,
+        &WindowGeometry,
+        &WindowOutput,
+        &AppliedPresentationInsets,
+        &WindowOutputIntersections,
+        &WindowPreferredOutput,
+    )>,
     clients: WindowClientResolver,
     mapped_toplevels: Query<(&ClientToplevel, Option<&MappedSurface>)>,
-    outputs: Query<(&WeldOutput, &weld_app::output::OutputGeometry)>,
+    outputs: Query<(&WeldOutput, &OutputGeometry, &OutputPosition)>,
     mut published: ResMut<PublishedOutputMemberships>,
     mut actions: ResMut<SurfaceActionQueue>,
 ) {
     published.scratch.clear();
     published.mapped_surfaces.clear();
     published.changed_surfaces.clear();
-    for (window, intersections, preferred) in &windows {
+    for (window, geometry, home, insets, intersections, preferred) in &windows {
+        let Ok((_, _, home_position)) = outputs.get(home.0) else {
+            continue;
+        };
+        let origin = (home_position.0 + geometry.position + Vec2::new(insets.0.left, insets.0.top))
+            .round()
+            .as_ivec2();
         let Some(client) = clients.mapped_client(window) else {
             continue;
         };
         let mut memberships = intersections
             .iter()
-            .filter_map(|output| outputs.get(output).ok().map(|(output, _)| output.id))
+            .filter_map(|output| outputs.get(output).ok().map(|(output, _, _)| output.id))
             .collect::<Vec<_>>();
         memberships.sort_unstable();
-        let preferred = preferred
+        let preferred_output = preferred
             .entity()
-            .and_then(|output| outputs.get(output).ok().map(|(output, _)| output.id))
-            .filter(|preferred| memberships.contains(preferred));
-        let preferred_scale_120 = preferred.and_then(|preferred| {
-            outputs.iter().find_map(|(output, geometry)| {
-                (output.id == preferred).then(|| {
-                    (geometry.scale_factor() * 120.0)
-                        .round()
-                        .clamp(1.0, u32::MAX as f32) as u32
-                })
-            })
+            .and_then(|entity| outputs.get(entity).ok())
+            .filter(|(output, _, _)| memberships.contains(&output.id));
+        let preferred = preferred_output.map(|(output, _, _)| output.id);
+        let preferred_scale_120 = preferred_output.map(|(_, geometry, _)| {
+            (geometry.scale_factor() * 120.0)
+                .round()
+                .clamp(1.0, u32::MAX as f32) as u32
         });
         if memberships.is_empty() {
             continue;
@@ -844,6 +855,7 @@ fn publish_window_output_memberships(
         published.scratch.insert(
             client.surface(),
             PublishedOutputMembership {
+                geometry_origin: (origin.x, origin.y),
                 outputs: memberships,
                 preferred,
                 preferred_scale_120,
@@ -886,6 +898,7 @@ fn publish_window_output_memberships(
         let membership = &published.scratch[&surface];
         actions.push(SurfaceAction::SetOutputs {
             surface,
+            geometry_origin: membership.geometry_origin,
             outputs: membership.outputs.clone(),
             preferred: membership.preferred,
             preferred_scale_120: membership.preferred_scale_120,
@@ -2131,6 +2144,44 @@ mod tests {
                 .into_iter()
                 .all(|action| !matches!(action, SurfaceAction::SetOutputs { .. }))
         );
+    }
+
+    #[test]
+    fn popup_origin_tracks_window_moves_and_decoration_insets() {
+        let mut app = test_app();
+        let client = mapped_toplevel(&mut app, SurfaceId::for_test(74));
+        let output = app
+            .world_mut()
+            .spawn((
+                WeldOutput {
+                    id: OutputId::new(2),
+                },
+                OutputGeometry::from_physical(UVec2::new(800, 600), 2.0),
+                OutputPosition(Vec2::new(-400.0, 200.0)),
+            ))
+            .id();
+        app.update();
+        let window = app.world().get::<OccupiesWindow>(client).expect("window").0;
+        app.world_mut()
+            .entity_mut(window)
+            .insert(WindowOutput(output));
+        app.world_mut().spawn((
+            PresentsWindow(window),
+            PresentationInsets::new(3.0, 33.0, 3.0, 3.0),
+        ));
+        for (position, expected) in [
+            (Vec2::new(10.0, 20.0), (-387, 253)),
+            (Vec2::new(25.0, 10.0), (-372, 243)),
+        ] {
+            app.world_mut()
+                .get_mut::<WindowGeometry>(window)
+                .expect("geometry")
+                .position = position;
+            app.update();
+            assert!(take_surface_actions(app.world_mut()).iter().any(|action|
+                matches!(action, SurfaceAction::SetOutputs { geometry_origin, .. } if *geometry_origin == expected)
+            ));
+        }
     }
 
     #[test]

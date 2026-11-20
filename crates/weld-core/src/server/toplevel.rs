@@ -53,6 +53,7 @@ use super::{
 };
 
 pub(super) struct ToplevelState {
+    pub(super) geometry_origin: Option<(i32, i32)>,
     pub(super) surface: WindowSurface,
     pub(super) decoration: WindowDecoration,
     pub(super) parent: Option<SurfaceId>,
@@ -74,6 +75,7 @@ impl ToplevelState {
         output: OutputId,
     ) -> Self {
         Self {
+            geometry_origin: None,
             surface: WindowSurface::X11 { window, surface },
             decoration: WindowDecoration::ServerSide,
             parent: None,
@@ -118,7 +120,7 @@ enum ResizeSource {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct SurfaceOutputAssignment {
-    memberships: Vec<OutputId>,
+    pub(super) memberships: Vec<OutputId>,
     pub(super) preferred: OutputId,
 }
 
@@ -414,6 +416,7 @@ impl ServerState {
         surface_id: SurfaceId,
         memberships: &[OutputId],
         preferred: Option<OutputId>,
+        geometry_origin: (i32, i32),
     ) {
         let Some(assignment) = self.resolve_output_assignment(memberships, preferred) else {
             warn!(?surface_id, "ignored an empty or unknown output assignment");
@@ -422,6 +425,7 @@ impl ServerState {
         let Some(toplevel) = self.toplevels.get_mut(surface_id) else {
             return;
         };
+        toplevel.geometry_origin = Some(geometry_origin);
         if toplevel.outputs == assignment {
             return;
         }
@@ -982,6 +986,7 @@ impl XdgShellHandler for ServerState {
         };
         let surface_handle = surface.clone();
         let state = ToplevelState {
+            geometry_origin: None,
             surface: WindowSurface::Xdg(surface),
             decoration: WindowDecoration::ClientSide,
             parent: None,
