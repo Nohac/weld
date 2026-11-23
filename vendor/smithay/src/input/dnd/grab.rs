@@ -318,10 +318,13 @@ where
             }
         }
 
-        if !validated && !data.drop_without_offer(&self.seat) {
-            self.data_source.cancel();
-        } else {
+        if validated {
             self.data_source.drop_performed();
+        } else if data.drop_without_offer(&self.seat) {
+            self.data_source.drop_performed();
+            self.data_source.finished();
+        } else {
+            self.data_source.cancel();
         }
 
         DndGrabHandler::dropped(
