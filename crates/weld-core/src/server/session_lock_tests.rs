@@ -91,7 +91,7 @@ fn session_lock_confirms_after_all_outputs_and_isolates_input_until_unlock() {
 
     let drag_files = tempfile::tempdir().expect("drag directory");
     let drag = FileDragPayload::from_paths(&[drag_files.path().to_owned()]).expect("drag payload");
-    f.server.dispatch_file_drag_input(&RawSeatEvent::new(
+    f.server.dispatch_desktop_drag_input(&RawSeatEvent::new(
         RawSeatEventKind::PointerMotion {
             position: weld_client::InputPosition::new(1.0, 1.0),
             relative: None,

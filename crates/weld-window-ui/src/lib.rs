@@ -5,6 +5,7 @@ use std::collections::HashSet;
 const PROFILE_TARGET: &str = "weld_profile";
 
 mod client;
+mod drag;
 mod interaction;
 mod mount;
 mod popup;
@@ -20,7 +21,7 @@ use bevy::{
         hierarchy::ChildOf,
         query::{Has, Or, With, Without},
         schedule::IntoScheduleConfigs,
-        system::{Commands, Query, SystemParam},
+        system::{Commands, Query, Res, SystemParam},
     },
     math::Vec2,
     prelude::{BoxShadow, Display, GlobalZIndex, Node, UiTargetCamera, ZIndex, px},
@@ -32,7 +33,7 @@ use weld_app::{
     output::{OutputCompositionCamera, OutputPosition, PrimaryOutput, WeldOutput},
     surface::{
         ClientDecorated, ClientPopup, ClientSurface, ClientToplevel, ClientToplevelParent,
-        MappedSurface, SurfaceAlphaMode, SurfaceView,
+        LocalToplevelDrag, MappedSurface, SurfaceAlphaMode, SurfaceView,
     },
 };
 use weld_window::persistence::PersistentWindow;
@@ -133,6 +134,7 @@ impl Plugin for WindowUiPlugin {
             .add_systems(
                 PreUpdate,
                 (
+                    drag::sync,
                     reconcile_client_window_projections,
                     sync_window_roots,
                     sync_popup_presentations,
@@ -410,7 +412,8 @@ struct ProjectionVisibility<'w, 's> {
 fn sync_window_roots(
     windows: WindowRootStateQuery,
     visibility_policy: ProjectionVisibility,
-    occupants: Query<Option<&MappedSurface>>,
+    occupants: Query<(&ClientToplevel, Option<&MappedSurface>)>,
+    drag: Option<Res<LocalToplevelDrag>>,
     mut roots: Query<(
         &WindowProjection,
         Option<&PresentationOffset>,
@@ -444,7 +447,13 @@ fn sync_window_roots(
             |occupant| {
                 occupants
                     .get(occupant.entity())
-                    .is_ok_and(|mapped| mapped.is_some())
+                    .is_ok_and(|(client, mapped)| {
+                        mapped.is_some()
+                            && !drag
+                                .as_ref()
+                                .and_then(|drag| drag.0.preview)
+                                .is_some_and(|preview| preview.surface == client.surface)
+                    })
             },
         );
         let allowed = visibility_policy

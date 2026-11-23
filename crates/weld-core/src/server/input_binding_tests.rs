@@ -13,6 +13,7 @@ pub(super) struct SelectionProbe {
     offers: HashMap<wayland_client::backend::ObjectId, Vec<String>>,
     selected: Option<wl_data_offer::WlDataOffer>,
     cancelled: Vec<u32>,
+    pub(super) performed: Vec<u32>,
 }
 
 fn setup() -> (Fixture, [SurfaceId; 2], ClientInputController) {
@@ -192,6 +193,9 @@ impl Dispatch<wl_data_source::WlDataSource, u32> for Observer {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_data_source::Event::DndDropPerformed = event {
+            state.selection.performed.push(*id);
+        }
         if let wl_data_source::Event::Cancelled = event {
             state.selection.cancelled.push(*id);
         }

@@ -92,6 +92,7 @@ fn resolve_input_effects(
     update_time: Res<InputUpdateTime>,
     resources: InputRoutingResources,
     blocked: Res<LocalInputBlockedSurfaces>,
+    drag: Option<Res<crate::surface::LocalToplevelDrag>>,
 ) {
     let InputRoutingResources {
         mut pending,
@@ -134,7 +135,7 @@ fn resolve_input_effects(
         .last_sent
         .and_then(|route| route.target)
         .is_some_and(|route| blocked.0.contains(&route.surface));
-    if !routing.pressed_buttons.is_empty() && !blocked_grab {
+    if !routing.pressed_buttons.is_empty() && !blocked_grab && drag.is_none() {
         return;
     }
     if blocked_grab {

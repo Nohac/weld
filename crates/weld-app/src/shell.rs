@@ -1102,6 +1102,18 @@ fn spawn_compositor_camera(
 }
 
 impl HostPolicy for AppShell {
+    fn update_toplevel_drag(&mut self, drag: Option<weld_core::host::ToplevelDrag>) {
+        if let Some(drag) = drag {
+            self.app
+                .world_mut()
+                .insert_resource(crate::surface::LocalToplevelDrag(drag));
+        } else {
+            self.app
+                .world_mut()
+                .remove_resource::<crate::surface::LocalToplevelDrag>();
+        }
+    }
+
     fn prepare_presentation(&mut self) -> bool {
         AppShell::prepare_presentation(self)
     }

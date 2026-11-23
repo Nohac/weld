@@ -245,13 +245,47 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn publish_file_drag_route(&mut self, update: ClientPointerRouteUpdate) {
+    pub(crate) fn publish_desktop_drag_route(&mut self, update: ClientPointerRouteUpdate) {
         self.file_drag.route = update
             .route
             .filter(|route| route.surface.source() == crate::WAYLAND_CLIENT_SOURCE);
-        if self.file_drag_active() {
+        if let Some(input) = self
+            .toplevel_drags
+            .seat()
+            .and_then(|seat| self.input_for_native(seat))
+        {
+            self.apply_pointer_motion(
+                &input,
+                update.position,
+                self.drag_hit(update.position),
+                None,
+                update.time,
+            );
+        } else if self.file_drag_active() {
             self.file_drag_motion(update.time);
         }
+    }
+
+    pub(super) fn drag_hit(&self, position: InputPosition) -> Option<SurfaceHit> {
+        let route = self.file_drag.route?;
+        if self
+            .toplevel_drags
+            .attached()
+            .is_some_and(|(surface, _, _)| {
+                route.surface == surface
+                    || self
+                        .popups
+                        .get(route.surface)
+                        .is_some_and(|popup| popup.owner == Some(surface))
+            })
+        {
+            return None;
+        }
+        Some(SurfaceHit {
+            surface: route.surface,
+            layer: route.layer,
+            local_position: route.transform.transform(position),
+        })
     }
 
     fn file_drag_motion(&mut self, time: u32) {
@@ -261,12 +295,7 @@ impl ServerState {
         let Some(pointer) = self.local_input.native.get_pointer() else {
             return;
         };
-        let hit = self.file_drag.route.map(|route| SurfaceHit {
-            surface: route.surface,
-            layer: route.layer,
-            local_position: route.transform.transform(position),
-        });
-        let focus = self.pointer_focus(position, hit);
+        let focus = self.pointer_focus(position, self.drag_hit(position));
         pointer.motion(
             self,
             focus,
@@ -281,11 +310,16 @@ impl ServerState {
 
     /// Buttons belong to the native drag. Motion continues through shell hit
     /// testing, whose route publication corrects the native offer target.
-    pub(crate) fn dispatch_file_drag_input(&mut self, event: &RawSeatEvent) -> bool {
+    pub(crate) fn dispatch_desktop_drag_input(&mut self, event: &RawSeatEvent) -> bool {
+        let drag_input = self
+            .toplevel_drags
+            .seat()
+            .and_then(|seat| self.input_for_native(seat));
         match &event.event {
             RawSeatEventKind::HostFocusLost => {
                 self.file_drag.position = None;
                 self.file_drag.route = None;
+                self.cancel_toplevel_drag();
                 self.cancel_file_drag();
                 self.file_drag.physical_buttons.clear();
                 self.file_drag.consumed_buttons.clear();
@@ -293,12 +327,24 @@ impl ServerState {
             }
             RawSeatEventKind::PointerMotion { position, .. } => {
                 self.file_drag.position = Some(*position);
+                if let Some(input) = drag_input {
+                    self.apply_pointer_motion(
+                        &input,
+                        *position,
+                        self.drag_hit(*position),
+                        None,
+                        event.time,
+                    );
+                }
                 if self.file_drag_active() {
                     self.file_drag_motion(event.time);
                 }
             }
-            RawSeatEventKind::PointerLeft { .. } => {
+            RawSeatEventKind::PointerLeft { position } => {
                 self.file_drag.route = None;
+                if let Some(input) = drag_input {
+                    self.apply_pointer_motion(&input, *position, None, None, event.time);
+                }
                 if self.file_drag_active() {
                     self.file_drag_motion(event.time);
                 }
@@ -316,6 +362,17 @@ impl ServerState {
                     self.file_drag.physical_buttons.insert(*button);
                 } else {
                     self.file_drag.physical_buttons.remove(button);
+                }
+                if let Some(input) = drag_input {
+                    let position = position.unwrap_or(input.pointer_position.get());
+                    self.apply_pointer_button(
+                        &input,
+                        position,
+                        self.drag_hit(position),
+                        button.0,
+                        *state,
+                        event.time,
+                    );
                 }
                 let consumed_release = *state == ButtonState::Released
                     && self.file_drag.consumed_buttons.remove(button);
@@ -362,10 +419,11 @@ impl ServerState {
                     }
                     return true;
                 }
-                if self.file_drag_active()
+                if (self.file_drag_active() || self.toplevel_drags.seat().is_some())
                     && *state == KeyboardKeyState::Pressed
                     && matches!(logical_key, Some(Key::Named(NamedKey::Escape)))
                 {
+                    self.cancel_toplevel_drag();
                     self.file_drag.escape = Some(*keycode);
                     self.cancel_file_drag();
                     return true;

@@ -716,6 +716,7 @@ impl ServerState {
                 )),
             });
         }
+        let was_mapped = toplevel.tree.client_mapped(root);
         let snapshot = toplevel.tree.update(surface_id, root, releases, geometry);
         tracing::trace!(
             target: "weld_surface_diag",
@@ -727,6 +728,9 @@ impl ServerState {
             window_geometry = ?snapshot.window_geometry,
             "committed surface geometry"
         );
+        if was_mapped && !snapshot.client_mapped {
+            self.toplevel_drags.detach(surface_id);
+        }
         if snapshot.root.is_none() {
             self.clear_input_focus_for_surface(root, self.event_time());
         }
@@ -1106,6 +1110,7 @@ impl ServerState {
         let Some((id, _state)) = self.toplevels.remove_surface(wl_surface) else {
             return;
         };
+        self.toplevel_drags.detach(id);
         self.forget_presentation(id);
         self.retire_input_target(id, self.event_time());
         self.clear_input_focus_for_surface(wl_surface, self.event_time());

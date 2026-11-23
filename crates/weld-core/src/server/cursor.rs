@@ -124,7 +124,9 @@ impl ServerState {
     }
 
     pub(crate) fn take_cursor_image(&mut self, clients: &ClientRuntime) -> Option<CursorImage> {
-        let selected = if self.file_drag_active() {
+        let selected = if self.toplevel_drags.seat().is_some() {
+            CursorImage::Named(CursorIcon::Grabbing)
+        } else if self.file_drag_active() {
             CursorImage::Named(CursorIcon::Copy)
         } else {
             select_cursor(

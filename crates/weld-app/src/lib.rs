@@ -31,11 +31,12 @@ pub mod surface {
     pub use crate::surface_impl::{
         ClientDecorated, ClientId, ClientPopup, ClientProvenance, ClientSource, ClientSourceId,
         ClientSurface, ClientToplevel, ClientToplevelHints, ClientToplevelParent,
-        ClientWindowMetadata, MappedSurface, PendingClientFullscreen, RoundedSurfaceClip,
-        ServerDecorated, SurfaceAction, SurfaceActionQueue, SurfaceAlphaMode,
-        SurfaceCommitRevisions, SurfaceId, SurfaceLayerId, SurfaceNode, SurfaceSystems,
-        SurfaceView, ToplevelInteractionRequest, ToplevelInteractionRequestKind,
-        ToplevelResizeEdge, WindowDecoration, register_client_source,
+        ClientWindowMetadata, LocalToplevelDrag, MappedSurface, PassiveSurfaceNode,
+        PendingClientFullscreen, RoundedSurfaceClip, ServerDecorated, SurfaceAction,
+        SurfaceActionQueue, SurfaceAlphaMode, SurfaceCommitRevisions, SurfaceId, SurfaceLayerId,
+        SurfaceNode, SurfaceSystems, SurfaceView, ToplevelInteractionRequest,
+        ToplevelInteractionRequestKind, ToplevelResizeEdge, WindowDecoration,
+        register_client_source,
     };
 
     #[cfg(feature = "test-support")]

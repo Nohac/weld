@@ -54,6 +54,12 @@ use wayland_protocols::{
     xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 
+use wayland_protocols::xdg::toplevel_drag::v1::client::{
+    xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, xdg_toplevel_drag_v1::XdgToplevelDragV1,
+};
+delegate_noop!(Observer: ignore XdgToplevelDragManagerV1);
+delegate_noop!(Observer: ignore XdgToplevelDragV1);
+
 use super::{
     ClientState, OutputDescriptor, OutputMetrics, ServerOptions, ServerOutputDefinition,
     ServerState, WaylandClientBridge,
@@ -84,6 +90,7 @@ struct Observer {
     desktop_windows: desktop_window_tests::Probe,
     activation: activation_tests::Probe,
     file_drag: file_drag_tests::Probe,
+    drag_manager: Option<XdgToplevelDragManagerV1>,
     layers: Option<
         wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1,
     >,
@@ -134,6 +141,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Observer {
                 }
                 "ext_session_lock_manager_v1" => {
                     state.lock.manager = Some(registry.bind(name, 1, qh, ()));
+                }
+                "xdg_toplevel_drag_manager_v1" => {
+                    state.drag_manager = Some(registry.bind(name, 1, qh, ()))
                 }
                 "wl_data_device_manager" => {
                     state.selection.manager = Some(registry.bind(name, version.min(3), qh, ()));

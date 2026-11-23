@@ -1165,6 +1165,7 @@ fn admit_mapped_toplevels(
     mut commands: Commands,
     mut registry: ResMut<WindowRegistry>,
     surfaces: UnclaimedToplevels,
+    drag: Option<Res<weld_app::surface::LocalToplevelDrag>>,
     persistent_windows: persistence::PersistenceAdmission,
 ) {
     let _admission_span =
@@ -1173,7 +1174,13 @@ fn admit_mapped_toplevels(
     let mut unclaimed = surfaces.iter().collect::<Vec<_>>();
     unclaimed.sort_unstable_by_key(|(_, toplevel, _)| toplevel.surface);
     let mut reserved = HashSet::new();
+    let attached = drag
+        .and_then(|drag| drag.0.preview)
+        .map(|preview| preview.surface);
     for (surface_entity, toplevel, mapped) in unclaimed {
+        if Some(toplevel.surface) == attached {
+            continue;
+        }
         if let Some(window) =
             persistent_windows.take_match(surface_entity, toplevel.surface.source(), &mut reserved)
         {
@@ -2091,6 +2098,29 @@ mod tests {
                 .map(WindowOccupant::entity),
             Some(surface)
         );
+    }
+
+    #[test]
+    fn detached_tab_is_admitted_only_after_drop() {
+        let mut app = test_app();
+        let surface = SurfaceId::for_test(91);
+        let client = mapped_toplevel(&mut app, surface);
+        app.world_mut()
+            .insert_resource(weld_app::surface::LocalToplevelDrag(
+                weld_core::host::ToplevelDrag {
+                    preview: Some(weld_core::host::ToplevelDragPreview {
+                        surface,
+                        pointer: weld_client::InputPosition::new(140.0, 25.0),
+                        offset: (0, 0),
+                    }),
+                },
+            ));
+        app.update();
+        assert!(app.world().get::<OccupiesWindow>(client).is_none());
+        app.world_mut()
+            .remove_resource::<weld_app::surface::LocalToplevelDrag>();
+        app.update();
+        assert!(app.world().get::<OccupiesWindow>(client).is_some());
     }
 
     #[test]

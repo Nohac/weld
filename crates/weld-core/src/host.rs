@@ -25,6 +25,20 @@ use crate::{
 };
 use weld_client::{ClientPointerRouteUpdate, ClientRequest, ClientSurfaceEvent};
 
+/// Local pointer drag state published before window admission and hit testing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToplevelDrag {
+    pub preview: Option<ToplevelDragPreview>,
+}
+
+/// Desktop pointer position and client-supplied hotspot in window-geometry coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToplevelDragPreview {
+    pub surface: crate::surface::SurfaceId,
+    pub pointer: weld_client::InputPosition,
+    pub offset: (i32, i32),
+}
+
 /// Distribution options consumed by either host backend.
 #[derive(Default)]
 pub(crate) struct RunOptions {
@@ -411,6 +425,7 @@ pub enum CompositionDemand {
 
 /// Application policy, independent of whether the host renders locally.
 pub trait HostPolicy {
+    fn update_toplevel_drag(&mut self, _drag: Option<ToplevelDrag>) {}
     /// First publication enables the desktop window-management protocol.
     fn take_desktop_windows(&mut self) -> Option<Vec<DesktopWindow>> {
         None

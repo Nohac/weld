@@ -44,9 +44,12 @@ identity from raw input through focus and delivery. Neither capability should
 be simulated by global singleton state once its implementation begins.
 
 Weld accepts pointer drag-and-drop requests within its local Wayland client
-source through Smithay's existing DnD grab and action negotiation. Touch DnD
-remains disabled because Weld does not yet deliver touch input, and drag-icon
-surfaces are safely released without being presented. Cross-adapter and remote
+source through Smithay's DnD grab and action negotiation. During a local
+pointer drag, `xdg-toplevel-drag-v1` lets the client attach a window to the
+cursor. Weld projects its content above the desktop and hit-tests the surfaces
+underneath. Unmapping the window detaches it so the client can reattach the tab.
+A new window still attached on release enters normal window management.
+Touch DnD and presentation of standalone drag-icon surfaces remain unsupported. Cross-adapter and remote
 DnD require the neutral lifecycle and transfer boundary described in
 [Remote hoisting](remote-hoisting.md#drag-and-drop-and-transferred-data--direction).
 

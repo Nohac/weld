@@ -263,7 +263,7 @@ pub(super) fn run(
         .state
         .data
         .server
-        .dispatch_file_drag_input(&initial_input);
+        .dispatch_desktop_drag_input(&initial_input);
     if application.enqueue_input_event(initial_input.clone()) {
         runtime
             .state
@@ -408,7 +408,7 @@ impl DrmDriver {
     ) {
         let route = state.clients.active_pointer_route();
         let mut event = state.data.server.constrain_local_input(event, route);
-        if state.data.server.dispatch_file_drag_input(&event) {
+        if state.data.server.dispatch_desktop_drag_input(&event) {
             return;
         }
         if let RawSeatEventKind::PointerMotion { position, .. } = &mut event.event {
@@ -486,7 +486,7 @@ impl NativeDriver<HostEvent> for DrmDriver {
                         if state.data.server.dispatch_lock_input(&event) {
                             continue;
                         }
-                        if state.data.server.dispatch_file_drag_input(&event) {
+                        if state.data.server.dispatch_desktop_drag_input(&event) {
                             continue;
                         }
                         let forward = application.enqueue_input_event(event.clone());
@@ -506,7 +506,7 @@ impl NativeDriver<HostEvent> for DrmDriver {
                         self.input.last_event_time_msec(),
                     );
                     let focus_lost = state.data.server.resolve_input(focus_lost);
-                    state.data.server.dispatch_file_drag_input(&focus_lost);
+                    state.data.server.dispatch_desktop_drag_input(&focus_lost);
                     if !state.data.server.dispatch_lock_input(&focus_lost) {
                         let _ = application.enqueue_input_event(focus_lost.clone());
                         state
@@ -530,7 +530,7 @@ impl NativeDriver<HostEvent> for DrmDriver {
                     state
                         .data
                         .server
-                        .dispatch_file_drag_input(&self.input.initial_event());
+                        .dispatch_desktop_drag_input(&self.input.initial_event());
                     if !state.data.server.session_locked() {
                         application.restore_input_focus();
                     }
@@ -1096,7 +1096,7 @@ impl OutputScaleUpdate<'_> {
         self.application.update_output_topology(self.current);
         if let Some(event) = self.input.update_output_topology(topology)
             && !self.server.dispatch_lock_input(&event)
-            && !self.server.dispatch_file_drag_input(&event)
+            && !self.server.dispatch_desktop_drag_input(&event)
             && self.application.enqueue_input_event(event.clone())
         {
             self.clients.dispatch_unconsumed_input(event.into_runtime());

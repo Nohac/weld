@@ -305,7 +305,7 @@ impl NativeDriver<NestedEvent> for NestedDriver {
                     .data
                     .server
                     .constrain_local_input(event, state.clients.active_pointer_route());
-                if state.data.server.dispatch_file_drag_input(&event) {
+                if state.data.server.dispatch_desktop_drag_input(&event) {
                     continue;
                 }
                 let forward = shell.enqueue_input_event(event.clone());

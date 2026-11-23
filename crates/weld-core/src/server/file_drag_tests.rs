@@ -46,27 +46,28 @@ pub(super) fn device_event(probe: &mut Probe, event: &wl_data_device::Event) {
 
 fn motion(f: &mut Fixture, target: Option<SurfaceId>) {
     let position = InputPosition::new(1.0, 1.0);
-    assert!(!f.server.dispatch_file_drag_input(&RawSeatEvent::new(
+    assert!(!f.server.dispatch_desktop_drag_input(&RawSeatEvent::new(
         RawSeatEventKind::PointerMotion {
             position,
             relative: None
         },
         1
     )));
-    f.server.publish_file_drag_route(ClientPointerRouteUpdate {
-        route: target.map(|surface| ClientPointerRoute {
-            surface,
-            layer: SurfaceLayerId::new(1),
-            transform: InputTransform::IDENTITY,
-        }),
-        position,
-        time: 1,
-    });
+    f.server
+        .publish_desktop_drag_route(ClientPointerRouteUpdate {
+            route: target.map(|surface| ClientPointerRoute {
+                surface,
+                layer: SurfaceLayerId::new(1),
+                transform: InputTransform::IDENTITY,
+            }),
+            position,
+            time: 1,
+        });
     f.sync();
     f.sync();
 }
 fn button(f: &mut Fixture, state: ButtonState) {
-    assert!(f.server.dispatch_file_drag_input(&RawSeatEvent::new(
+    assert!(f.server.dispatch_desktop_drag_input(&RawSeatEvent::new(
         RawSeatEventKind::PointerButton {
             position: Some(InputPosition::new(1.0, 1.0)),
             button: LinuxButtonCode(0x110),
@@ -96,7 +97,7 @@ fn file_drag_starts_at_the_drm_cursor_before_motion_and_after_reactivation() {
     let files = tempfile::tempdir().expect("directory");
     let payload = FileDragPayload::from_paths(&[files.path().to_owned()]).expect("payload");
     for _ in 0..2 {
-        assert!(!f.server.dispatch_file_drag_input(&input.initial_event()));
+        assert!(!f.server.dispatch_desktop_drag_input(&input.initial_event()));
         f.server
             .begin_file_drag(payload.clone())
             .expect("initialized DRM cursor can start a drag without physical motion");
@@ -104,7 +105,7 @@ fn file_drag_starts_at_the_drm_cursor_before_motion_and_after_reactivation() {
         assert_eq!(pointer.current_location(), (640.0, 360.0).into());
         assert!(f.server.file_drag_active());
         f.server
-            .dispatch_file_drag_input(&RawSeatEvent::new(RawSeatEventKind::HostFocusLost, 1));
+            .dispatch_desktop_drag_input(&RawSeatEvent::new(RawSeatEventKind::HostFocusLost, 1));
         assert!(!f.server.file_drag_active());
         assert!(
             f.server.begin_file_drag(payload.clone()).is_err(),
@@ -177,7 +178,7 @@ fn windowless_drag_offers_files_without_a_source_window_and_cleans_up_cancel() {
     f.sync();
     button(&mut f, ButtonState::Pressed);
     for state in [KeyboardKeyState::Pressed, KeyboardKeyState::Released] {
-        assert!(f.server.dispatch_file_drag_input(&RawSeatEvent::new(
+        assert!(f.server.dispatch_desktop_drag_input(&RawSeatEvent::new(
             RawSeatEventKind::Keyboard {
                 keycode: LinuxKeycode(1),
                 logical_key: Some(Key::Named(NamedKey::Escape)),
@@ -197,7 +198,7 @@ fn windowless_drag_offers_files_without_a_source_window_and_cleans_up_cancel() {
         .expect("no stuck native button or grab");
     assert!(
         !f.server
-            .dispatch_file_drag_input(&RawSeatEvent::new(RawSeatEventKind::HostFocusLost, 4))
+            .dispatch_desktop_drag_input(&RawSeatEvent::new(RawSeatEventKind::HostFocusLost, 4))
     );
     assert!(!f.server.file_drag_active());
 }
@@ -263,4 +264,124 @@ fn file_drag_crosses_per_client_seats_without_moving_keyboard_focus() {
     button(&mut f, ButtonState::Released);
     assert_eq!(f.observer.file_drag.drops, 1);
     assert_eq!(f.server.local_input.desired_focus.get(), Some(first_id));
+}
+
+#[test]
+#[ignore = "uses a private Wayland socket; run serialized"]
+fn toplevel_drag_tracks_mapping_destination_and_release() {
+    let mut f = Fixture::new();
+    let origin = f.surface(1801);
+    let (origin_id, _) = f.toplevel(&origin);
+    origin.attach(Some(&f.buffer()), 0, 0);
+    origin.commit();
+    let target = f.surface(1802);
+    let (target_id, _) = f.toplevel(&target);
+    target.attach(Some(&f.buffer()), 0, 0);
+    target.commit();
+    f.sync();
+    f.sync();
+    let queue = f.queue.handle();
+    let manager = f.observer.selection.manager.clone().expect("data manager");
+    let device = manager.get_data_device(&f.observer.selection.seats[0], &queue, ());
+    let source = manager.create_data_source(&queue, 1);
+    source.offer("text/uri-list".into());
+    source.set_actions(wl_data_device_manager::DndAction::Copy);
+    let manager = f.observer.drag_manager.clone().expect("drag protocol");
+    let drag = manager.get_xdg_toplevel_drag(&source, &queue, ());
+    manager.destroy();
+    f.server.route_controller_input(
+        None,
+        input_seat_tests::button(origin_id, ButtonState::Pressed),
+    );
+    f.sync();
+    device.start_drag(
+        Some(&source),
+        &origin,
+        None,
+        f.observer.input.last_button_serial.expect("grab serial"),
+    );
+    f.sync();
+    assert!(f.server.toplevel_drag().expect("started").preview.is_none());
+
+    let preview = f.surface(1803);
+    let shell = f.observer.shell.clone().expect("shell");
+    let xdg = shell.get_xdg_surface(&preview, &queue, ());
+    let role = xdg.get_toplevel(&queue, ());
+    drag.attach(&role, 10, 20);
+    preview.commit();
+    f.sync();
+    preview.attach(Some(&f.buffer()), 0, 0);
+    preview.commit();
+    f.sync();
+    motion(&mut f, Some(target_id));
+    let attached = f
+        .server
+        .toplevel_drag()
+        .expect("drag")
+        .preview
+        .expect("attached");
+    assert_eq!(attached.pointer, InputPosition::new(1.0, 1.0));
+    assert_eq!(attached.offset, (10, 20));
+    assert_eq!(f.observer.file_drag.enters.last(), Some(&target.id()));
+    motion(&mut f, Some(attached.surface));
+    assert!(!f.observer.file_drag.enters.contains(&preview.id()));
+    preview.attach(None, 0, 0);
+    preview.commit();
+    f.sync();
+    assert!(
+        f.server
+            .toplevel_drag()
+            .expect("drag continues")
+            .preview
+            .is_none()
+    );
+    drag.attach(&role, 1, 1);
+    f.sync();
+    assert!(f.server.toplevel_drag().expect("drag").preview.is_some());
+    motion(&mut f, None);
+    origin.attach(None, 0, 0);
+    origin.commit();
+    f.sync();
+    assert!(
+        f.server.toplevel_drag().is_some(),
+        "the source owns the grab after its origin unmaps"
+    );
+    f.server.dispatch_desktop_drag_input(&RawSeatEvent::new(
+        RawSeatEventKind::PointerButton {
+            position: Some(InputPosition::new(2.0, 2.0)),
+            button: LinuxButtonCode(0x110),
+            state: ButtonState::Released,
+        },
+        2,
+    ));
+    f.sync();
+    assert!(f.server.toplevel_drag().is_none());
+    assert_eq!(f.observer.selection.performed, [1]);
+    drag.destroy();
+    source.destroy();
+    f.sync();
+}
+
+#[test]
+#[ignore = "uses a private Wayland socket; run serialized"]
+fn toplevel_drag_rejects_duplicate_source_reservations() {
+    let mut f = Fixture::new();
+    let queue = f.queue.handle();
+    let data = f.observer.selection.manager.as_ref().expect("data device");
+    let source = data.create_data_source(&queue, 1);
+    let manager = f.observer.drag_manager.as_ref().expect("drag manager");
+    manager.get_xdg_toplevel_drag(&source, &queue, ());
+    manager.get_xdg_toplevel_drag(&source, &queue, ());
+    f.connection.flush().expect("send duplicate reservation");
+    f.event_loop
+        .dispatch(Some(Duration::from_millis(10)), &mut f.server)
+        .expect("dispatch");
+    f.server.flush_clients();
+    let _ = f.queue.prepare_read().expect("read guard").read();
+    let error = f
+        .connection
+        .protocol_error()
+        .expect("duplicate source error");
+    assert_eq!(error.object_id, manager.id().protocol_id());
+    assert_eq!(error.code, wayland_protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::Error::InvalidSource as u32);
 }

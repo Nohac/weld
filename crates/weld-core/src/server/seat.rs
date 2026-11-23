@@ -1,6 +1,6 @@
 //! Smithay seat delivery and protocol focus application.
 
-use std::{borrow::Cow, cell::RefCell, rc::Rc};
+use std::{any::Any, borrow::Cow, cell::RefCell, rc::Rc};
 
 use smithay::{
     backend::input::{
@@ -8,7 +8,7 @@ use smithay::{
     },
     input::{
         Seat, SeatHandler,
-        dnd::{DnDGrab, DndGrabHandler, GrabType, Source},
+        dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
         keyboard::{FilterResult, KeyboardSource, LegacyRepeat, RepeatMode, xkb},
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, Focus, GestureHoldBeginEvent,
@@ -20,9 +20,9 @@ use smithay::{
     },
     reexports::wayland_server::{
         Resource,
-        protocol::{wl_seat, wl_surface::WlSurface},
+        protocol::{wl_data_source::WlDataSource, wl_seat, wl_surface::WlSurface},
     },
-    utils::{Logical, SERIAL_COUNTER},
+    utils::{Logical, Point, SERIAL_COUNTER},
     wayland::{
         seat::WaylandFocus,
         selection::{
@@ -121,7 +121,9 @@ impl ServerState {
         }
     }
     pub(super) fn apply_client_input(&mut self, input: ClientInputEvent) {
-        if self.file_drag_active() && matches!(input.target, ClientInputTarget::Pointer { .. }) {
+        if (self.file_drag_active() || self.toplevel_drags.seat().is_some())
+            && matches!(input.target, ClientInputTarget::Pointer { .. })
+        {
             return;
         }
         self.route_controller_input(None, input);
@@ -612,7 +614,7 @@ impl ServerState {
         }
     }
 
-    fn apply_pointer_motion(
+    pub(super) fn apply_pointer_motion(
         &mut self,
         input_seat: &InputSeat,
         mut position: InputPosition,
@@ -666,7 +668,7 @@ impl ServerState {
         self.retry_pending_focus(input_seat, pointer.is_grabbed());
     }
 
-    fn apply_pointer_button(
+    pub(super) fn apply_pointer_button(
         &mut self,
         input_seat: &InputSeat,
         mut position: InputPosition,
@@ -929,16 +931,27 @@ impl ServerState {
     }
 
     pub(super) fn release_host_input(&mut self, time: u32) {
+        self.cancel_toplevel_drag();
         self.cancel_file_drag();
         self.release_controller_input(None, time);
     }
 
     pub(super) fn release_seat_input(&mut self, input_seat: &InputSeat, time: u32) {
+        if self.toplevel_drags.seat() == Some(&input_seat.native) {
+            self.cancel_toplevel_drag();
+        }
+        self.release_surface_input(input_seat, time);
+    }
+
+    fn release_surface_input(&mut self, input_seat: &InputSeat, time: u32) {
         self.cancel_touch_context(input_seat, time);
         self.clear_selection_focus(&input_seat.native);
         input_seat.keyboard_repeats.borrow_mut().clear();
         self.dismiss_popup_grab(input_seat, time);
-        self.release_seat_pointer(input_seat, time);
+        // An attached tab can disappear while the data source still owns the pointer.
+        if self.toplevel_drags.seat() != Some(&input_seat.native) {
+            self.release_seat_pointer(input_seat, time);
+        }
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = input_seat.native.get_keyboard() {
             keyboard.release_source(self, KeyboardSource::MAIN);
@@ -952,6 +965,9 @@ impl ServerState {
     }
 
     fn release_seat_pointer(&mut self, input_seat: &InputSeat, time: u32) {
+        if self.toplevel_drags.seat() == Some(&input_seat.native) {
+            self.cancel_toplevel_drag();
+        }
         input_seat.pointer_target.set(None);
         if let Some(gesture) = input_seat.active_gesture.take() {
             self.apply_pointer_gesture(input_seat, gesture.cancelled(), time);
@@ -1032,7 +1048,7 @@ impl ServerState {
                 input.desired_focus.set(None);
             }
             if input.focused_toplevel.get() == Some(surface) {
-                self.release_seat_input(&input, time);
+                self.release_surface_input(&input, time);
                 self.focus_seat(&input, None);
             } else {
                 let keys = input.keyboard_repeats.borrow().keys_for_surface(surface);
@@ -1100,7 +1116,7 @@ impl ServerState {
             .and_then(|focus| focus.wl_surface().map(Cow::into_owned))
             .as_ref()
             == Some(surface);
-        if pointer_matches {
+        if pointer_matches && self.toplevel_drags.seat() != Some(&input_seat.native) {
             self.release_seat_pointer(input_seat, time);
         }
         let popup_ended = input_seat
@@ -1388,6 +1404,14 @@ impl wlr_data_control::DataControlHandler for ServerState {
 }
 
 impl DataDeviceHandler for ServerState {
+    fn allow_selection_source(&mut self, source: &WlDataSource) -> bool {
+        self.toplevel_drags.allow_selection(source)
+    }
+
+    fn data_source_destroyed(&mut self, source: &WlDataSource) {
+        self.drag_source_destroyed(source);
+    }
+
     fn data_device_seat(&self, seat: &Seat<Self>) -> Seat<Self> {
         seat.user_data()
             .get::<super::seat_bindings::SelectionGroup>()
@@ -1400,7 +1424,25 @@ impl DataDeviceHandler for ServerState {
     }
 }
 
-impl DndGrabHandler for ServerState {}
+impl DndGrabHandler for ServerState {
+    fn drop_without_offer(&self, seat: &Seat<Self>) -> bool {
+        self.toplevel_drags.seat() == Some(seat) && self.toplevel_drags.attached().is_some()
+    }
+
+    fn dropped(
+        &mut self,
+        _: Option<DndTarget<'_, Self>>,
+        _: bool,
+        seat: Seat<Self>,
+        _: Point<f64, Logical>,
+    ) {
+        self.toplevel_drags.finish(&seat);
+    }
+
+    fn cancelled(&mut self, seat: Seat<Self>, _: Point<f64, Logical>) {
+        self.toplevel_drags.finish(&seat);
+    }
+}
 impl WaylandDndGrabHandler for ServerState {
     fn dnd_requested<S: Source>(
         &mut self,
@@ -1410,6 +1452,15 @@ impl WaylandDndGrabHandler for ServerState {
         serial: smithay::utils::Serial,
         grab_type: GrabType,
     ) {
+        let drag_source = (&source as &dyn Any)
+            .downcast_ref::<WlDataSource>()
+            .filter(|source| self.toplevel_drags.contains(source))
+            .cloned();
+        if let Some(source) = &drag_source
+            && !self.toplevel_drags.submit(source)
+        {
+            return;
+        }
         if grab_type == GrabType::Touch {
             source.cancel();
             return;
@@ -1419,17 +1470,43 @@ impl WaylandDndGrabHandler for ServerState {
             source.cancel();
             return;
         };
-        let Some(start_data) = pointer.grab_start_data() else {
+        let Some(mut start_data) = pointer.grab_start_data() else {
             warn!("cancelled pointer drag without an active implicit grab");
             source.cancel();
             return;
         };
+        if let Some(source) = &drag_source
+            && (self.session_locked()
+                || self.toplevel_drags.seat().is_some()
+                || !self
+                    .input_for_native(&seat)
+                    .is_some_and(|input| input.controller.get().is_none())
+                || !start_data
+                    .focus
+                    .as_ref()
+                    .is_some_and(|(focus, _)| focus.same_client_as(&source.id())))
+        {
+            source.cancelled();
+            return;
+        }
+        // Smithay otherwise ties the DnD grab lifetime to its original wl_surface.
+        // The source and originating seat own this grab across tab reattachments.
+        if drag_source.is_some() {
+            start_data.focus = None;
+        }
+        let drag_seat = seat.clone();
         pointer.set_grab(
             self,
             DnDGrab::new_pointer(&self.display_handle, start_data, source, seat),
             serial,
             Focus::Keep,
         );
+        if let Some(source) = drag_source {
+            if let Some(input) = self.input_for_native(&drag_seat) {
+                input.ordinary_implicit_grab.set(None);
+            }
+            self.toplevel_drags.start(source, drag_seat);
+        }
     }
 }
 

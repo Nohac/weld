@@ -28,6 +28,7 @@ pub(crate) mod session_lock;
 mod shm;
 mod surface_tree;
 mod toplevel;
+mod toplevel_drag;
 mod touch;
 mod touch_grab;
 mod window;
@@ -117,6 +118,7 @@ pub struct ServerState {
     _presentation_time: smithay::wayland::presentation::PresentationState,
     session_lock: session_lock::SessionLock,
     file_drag: file_drag::FileDragState,
+    toplevel_drags: toplevel_drag::ToplevelDrags,
     pointer_constraints: pointer_constraints::PointerConstraints,
     xdg_shell_state: XdgShellState,
     activation: smithay::wayland::xdg_activation::XdgActivationState,
@@ -212,6 +214,7 @@ impl ServerState {
             initial_toplevel_size,
         } = options;
         let display_handle = display.handle();
+        toplevel_drag::init(&display_handle);
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let capture =
             capture::ImageCaptures::new(&display_handle, loop_handle.clone(), dmabuf_capabilities);
@@ -383,6 +386,7 @@ impl ServerState {
             capture,
             _presentation_time: presentation_time,
             session_lock,
+            toplevel_drags: Default::default(),
             file_drag: file_drag::FileDragState::default(),
             pointer_constraints: pointer_constraints::PointerConstraints::default(),
             xdg_shell_state,

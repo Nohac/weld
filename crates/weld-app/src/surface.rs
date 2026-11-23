@@ -247,6 +247,14 @@ impl MappedSurface {
     }
 }
 
+/// Active native drag, including the optional attached desktop preview.
+#[derive(Resource)]
+pub struct LocalToplevelDrag(pub weld_core::host::ToplevelDrag);
+
+/// Mount surface pixels without adding input regions to picking.
+#[derive(Component)]
+pub struct PassiveSurfaceNode;
+
 /// Which logical bounds a [`SurfaceNode`] presents.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SurfaceView {
@@ -1508,6 +1516,7 @@ type SurfaceNodeQuery<'world, 'state> = Query<
     (
         Entity,
         &'static SurfaceNode,
+        bevy::ecs::query::Has<PassiveSurfaceNode>,
         &'static mut MaterialNode<SurfaceUiMaterial>,
         &'static mut Node,
         Option<&'static SurfaceOverlayNodes>,
@@ -1558,6 +1567,7 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
     for (
         entity,
         surface_node,
+        passive,
         mut material_node,
         mut node,
         existing_overlays,
@@ -1701,7 +1711,7 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
             .map(|input| input.regions.len())
             .sum::<usize>();
         let mut tracked_inputs = Vec::with_capacity(input_capacity);
-        for input in &content.inputs {
+        for input in content.inputs.iter().filter(|_| !passive) {
             for (region, rectangle) in input.regions.iter().enumerate() {
                 let key = SurfaceInputNodeKey {
                     layer: input.layer,

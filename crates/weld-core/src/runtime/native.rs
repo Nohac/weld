@@ -228,6 +228,7 @@ impl<Event: 'static> NativeRuntime<Event> {
         let mut invalid_events = Vec::new();
         let mut invalid_effects = Vec::new();
         let mut policy_clock = PolicyClock::new(interval);
+        let mut previous_drag = None;
         let mut policy_dirty = integration.application().is_some();
         let started_at = Instant::now();
         loop {
@@ -338,6 +339,17 @@ impl<Event: 'static> NativeRuntime<Event> {
                 .is_some_and(|app| app.take_policy_wake())
             {
                 policy_dirty = true;
+                if let Some((driver, _)) = integration.native() {
+                    driver.client_demand(CompositionDemand::Settle);
+                }
+            }
+            let drag = self.state.data.server.toplevel_drag();
+            if drag != previous_drag {
+                previous_drag = drag;
+                if let Some(app) = integration.application() {
+                    app.update_toplevel_drag(drag);
+                    policy_dirty = true;
+                }
                 if let Some((driver, _)) = integration.native() {
                     driver.client_demand(CompositionDemand::Settle);
                 }
@@ -488,7 +500,7 @@ pub(crate) fn apply_policy_requests<Event>(
     }
     state.data.server.apply_pending_client_work();
     for route in policy.take_pointer_route_updates() {
-        state.data.server.publish_file_drag_route(route);
+        state.data.server.publish_desktop_drag_route(route);
         state.clients.publish_pointer_route(route);
     }
     state.data.server.apply_pending_client_work();

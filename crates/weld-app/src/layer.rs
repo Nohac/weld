@@ -11,4 +11,5 @@ pub const BACKGROUND_Z_INDEX: i32 = -2_000_000;
 pub const BOTTOM_Z_INDEX: i32 = -1_000_000;
 pub const TOP_Z_INDEX: i32 = 1_000_000;
 pub const OVERLAY_Z_INDEX: i32 = 2_000_000;
+pub const DRAG_PREVIEW_Z_INDEX: i32 = OVERLAY_Z_INDEX + 1;
 pub const SHELL_Z_INDEX: i32 = i32::MAX - 1;
