@@ -77,6 +77,7 @@ where
 
     fn destroyed(&self, state: &mut D, _client: ClientId, source: &WlDataSource) {
         self.alive_tracker.destroy_notify();
+        state.data_source_destroyed(source);
 
         if state.data_device_state().used_sources.remove(source).is_none() {
             return;

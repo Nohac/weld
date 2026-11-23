@@ -129,6 +129,14 @@ pub trait DataDeviceHandler: Sized + SelectionHandler + WaylandDndGrabHandler {
         seat.clone()
     }
 
+    /// Allows a protocol extension to reserve a data source for drag and drop.
+    fn allow_selection_source(&mut self, _source: &WlDataSource) -> bool {
+        true
+    }
+
+    /// Releases extension state when the source resource is destroyed.
+    fn data_source_destroyed(&mut self, _source: &WlDataSource) {}
+
     /// Action chooser for DnD negotiation
     fn action_choice(&mut self, available: WlDndAction, preferred: WlDndAction) -> WlDndAction {
         default_action_chooser(available, preferred)
@@ -589,6 +597,11 @@ pub struct DataDeviceState {
 }
 
 impl DataDeviceState {
+    /// Whether a source has already been submitted to a data device.
+    pub fn source_used(&self, source: &WlDataSource) -> bool {
+        self.used_sources.contains_key(source)
+    }
+
     /// Regiseter new [WlDataDeviceManager] global
     pub fn new<D>(display: &DisplayHandle) -> Self
     where

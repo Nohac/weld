@@ -146,6 +146,9 @@ where
                 debug!(serial = ?serial, client = ?client, "denying drag from client without implicit grab");
             }
             wl_data_device::Request::SetSelection { source, .. } => {
+                if source.as_ref().is_some_and(|source| !handler.allow_selection_source(source)) {
+                    return;
+                }
                 let seat_data = match seat.get_keyboard() {
                     Some(keyboard) if keyboard.client_of_object_has_focus(&resource.id()) => selection_seat
                         .user_data()

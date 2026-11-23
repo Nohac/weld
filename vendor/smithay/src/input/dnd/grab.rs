@@ -191,6 +191,11 @@ impl<'a, F, D: SeatHandler<PointerFocus = F, TouchFocus = F>> DndTarget<'a, D> {
 
 /// Events that are generated during drag'n'drop
 pub trait DndGrabHandler: SeatHandler + Sized {
+    /// Whether releasing an unaccepted offer completes a compositor-managed move.
+    fn drop_without_offer(&self, _seat: &Seat<Self>) -> bool {
+        false
+    }
+
     /// The drag'n'drop action was finished by the user releasing the pointer button / touch inputs.
     ///
     /// At this point, any icon should be removed.
@@ -313,7 +318,7 @@ where
             }
         }
 
-        if !validated {
+        if !validated && !data.drop_without_offer(&self.seat) {
             self.data_source.cancel();
         } else {
             self.data_source.drop_performed();
