@@ -73,6 +73,16 @@ struct Registry {
     next: Option<u64>,
 }
 
+impl Registry {
+    /// Consumers may retain an ended permit to reject queued work from its old session.
+    fn prune_inactive(&mut self) {
+        self.sessions.retain(|_, weak| {
+            weak.upgrade()
+                .is_some_and(|session| session.authorized.load(Ordering::Acquire))
+        });
+    }
+}
+
 impl Drop for Registry {
     fn drop(&mut self) {
         for session in self.sessions.values().filter_map(Weak::upgrade) {
@@ -114,9 +124,7 @@ impl AccessAuthority {
             authorized,
             "access revoked; explicit local authorization is required"
         );
-        registry
-            .sessions
-            .retain(|_, session| session.strong_count() > 0);
+        registry.prune_inactive();
         ensure!(
             registry.sessions.len() < MAX_SESSIONS,
             "access session capacity reached"
@@ -137,10 +145,11 @@ impl AccessAuthority {
     }
 
     pub fn status(&self) -> Result<AccessStatus> {
-        let registry = self
+        let mut registry = self
             .registry
             .lock()
             .map_err(|_| anyhow::anyhow!("access authority unavailable"))?;
+        registry.prune_inactive();
         Ok(AccessStatus {
             accepting: registry.accepting,
             blocked_participants: registry.blocked_participants.iter().cloned().collect(),
@@ -166,8 +175,9 @@ impl AccessAuthority {
                 .map_err(|_| anyhow::anyhow!("access authority unavailable"))?;
             let session = registry
                 .sessions
-                .get(&id)
-                .and_then(Weak::upgrade)
+                .remove(&id)
+                .and_then(|weak| weak.upgrade())
+                .filter(|session| session.authorized.load(Ordering::Acquire))
                 .context("access session unavailable")?;
             registry
                 .blocked_participants
@@ -187,7 +197,10 @@ impl AccessAuthority {
                 .map_err(|_| anyhow::anyhow!("access authority unavailable"))?;
             registry.accepting = false;
             registry.blocked_participants.clear();
-            for session in registry.sessions.values().filter_map(Weak::upgrade) {
+            for session in std::mem::take(&mut registry.sessions)
+                .into_values()
+                .filter_map(|weak| weak.upgrade())
+            {
                 session.authorized.store(false, Ordering::Release);
             }
         }
@@ -257,6 +270,27 @@ mod tests {
         drop(first);
         drop(second);
         assert!(authority.status().expect("status").sessions.is_empty());
+    }
+
+    #[test]
+    fn ended_permits_release_capacity_while_consumers_still_hold_them() {
+        let authority = AccessAuthority::new(|| {});
+        let mut live: Vec<_> = (0..MAX_SESSIONS)
+            .map(|_| authority.open("remote-control".into()).expect("open"))
+            .collect();
+        assert!(authority.open("extra".into()).is_err());
+
+        let ended = live.pop().expect("occupied slot");
+        ended.end();
+        let replacement = authority.open("remote-control".into()).expect("reuse slot");
+        assert_ne!(ended.id(), replacement.id());
+        assert!(!ended.is_authorized());
+        assert!(authority.open("extra".into()).is_err());
+
+        replacement.end();
+        let status = authority.status().expect("status");
+        assert_eq!(status.sessions.len(), live.len());
+        assert!(status.sessions.iter().all(|session| session.authorized));
     }
 
     #[test]
