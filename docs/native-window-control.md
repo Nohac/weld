@@ -39,6 +39,18 @@ Empty persistent slots retain their shorthand and report that they are waiting
 for an application. Resolution occurs once per request; queued operations remain
 bound to the resolved incarnation and are cancelled when it retires.
 
+## Force-close a client by clicking a window
+
+Run `weldctl kill` on the local desktop. The cursor becomes a crosshair.
+Left-click the application's content or frame to disconnect its display client.
+Escape or right-click cancels. Clicking the desktop or a panel ends selection
+without closing an application.
+
+All windows sharing the selected Wayland or X11 connection close, and unsaved
+work can be lost. Other XWayland clients keep running. Weld sends no process
+signal, so background processes can survive the disconnect. Use the window's
+normal close action when the application should have a chance to save.
+
 ## Remote control and live peek
 
 Enable control from the desktop using this Sway-config binding:

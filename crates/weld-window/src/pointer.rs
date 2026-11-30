@@ -106,7 +106,8 @@ pub struct WindowPointerPlugin;
 impl Plugin for WindowPointerPlugin {
     fn build(&self, app: &mut App) {
         register_pointer_shortcuts(app);
-        app.init_resource::<WindowPointerSettings>()
+        app.init_resource::<weld_app::input::PickedWindow>()
+            .init_resource::<WindowPointerSettings>()
             .init_resource::<WindowPointerShortcuts>()
             .init_resource::<ShortcutCapture>()
             .add_message::<MouseButtonInput>()
@@ -167,6 +168,8 @@ struct HoverFocus<'w, 's> {
 
 fn focus_under_pointer(
     mut hover: HoverFocus,
+    clients: WindowClientResolver,
+    mut picked: ResMut<weld_app::input::PickedWindow>,
     mut previous: Local<Option<Entity>>,
     mut commands: Commands,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -184,6 +187,9 @@ fn focus_under_pointer(
                 .get(*window)
                 .is_ok_and(|visibility| *visibility == WindowVisibility::Visible)
         });
+    picked.0 = target
+        .and_then(|window| clients.mapped_client(window))
+        .map(|client| client.surface());
     let entered = *previous != target;
     *previous = target;
     let mut moved = false;

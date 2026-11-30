@@ -24,8 +24,10 @@ pub(crate) fn native_operations(
     launcher: launch::Launcher,
     drag: weld_core::runtime::drag::DragController,
 ) -> weld_control::native::NativeOperations {
-    weld_control::native::NativeOperations::from(launch_handler(launcher)).with_drag(
-        move |request| {
+    let picker = drag.clone();
+    weld_control::native::NativeOperations::from(launch_handler(launcher))
+        .with_kill_selection(move || picker.pick_client_to_kill())
+        .with_drag(move |request| {
             let request = match request {
                 weld_control::native::DragRequest::Files(paths) => {
                     DragRequest::Begin(FileDragPayload::from_paths(&paths)?)
@@ -33,6 +35,5 @@ pub(crate) fn native_operations(
                 weld_control::native::DragRequest::Cancel => DragRequest::Cancel,
             };
             drag.request(request)
-        },
-    )
+        })
 }

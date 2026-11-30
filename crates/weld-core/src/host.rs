@@ -425,6 +425,10 @@ pub enum CompositionDemand {
 
 /// Application policy, independent of whether the host renders locally.
 pub trait HostPolicy {
+    /// Current global pointer location and the mapped window under it after picking.
+    fn picked_window(&self) -> Option<(weld_client::InputPosition, crate::surface::SurfaceId)> {
+        None
+    }
     fn update_toplevel_drag(&mut self, _drag: Option<ToplevelDrag>) {}
     /// First publication enables the desktop window-management protocol.
     fn take_desktop_windows(&mut self) -> Option<Vec<DesktopWindow>> {

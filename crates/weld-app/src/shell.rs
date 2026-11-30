@@ -1102,6 +1102,9 @@ fn spawn_compositor_camera(
 }
 
 impl HostPolicy for AppShell {
+    fn picked_window(&self) -> Option<(weld_client::InputPosition, crate::surface::SurfaceId)> {
+        crate::input::picked_window(self.app.world())
+    }
     fn update_toplevel_drag(&mut self, drag: Option<weld_core::host::ToplevelDrag>) {
         if let Some(drag) = drag {
             self.app

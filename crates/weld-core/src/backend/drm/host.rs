@@ -409,6 +409,7 @@ impl DrmDriver {
         let route = state.clients.active_pointer_route();
         let mut event = state.data.server.constrain_local_input(event, route);
         if state.data.server.dispatch_desktop_drag_input(&event) {
+            self.input_pending |= state.data.server.kill_selection_pending();
             return;
         }
         if let RawSeatEventKind::PointerMotion { position, .. } = &mut event.event {

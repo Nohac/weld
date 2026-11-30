@@ -499,6 +499,10 @@ pub(crate) fn apply_policy_requests<Event>(
         }
     }
     state.data.server.apply_pending_client_work();
+    state
+        .data
+        .server
+        .publish_window_pick(policy.picked_window());
     for route in policy.take_pointer_route_updates() {
         state.data.server.publish_desktop_drag_route(route);
         state.clients.publish_pointer_route(route);

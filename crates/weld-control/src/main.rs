@@ -23,6 +23,9 @@ struct Arguments {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Click a window to disconnect its display client, closing all its windows on this connection.
+    /// Escape or right-click cancels selection.
+    Kill,
     /// Offer local files at the pointer; click to drop, Escape/right-click to cancel.
     Drag {
         #[arg(long, conflicts_with = "paths")]
@@ -155,6 +158,12 @@ fn main() -> Result<()> {
         )?,
     };
     match args.command {
+        Command::Kill => match call(&path, &Request::PickClientToKill)? {
+            Response::Ok => {
+                println!("Click a window to disconnect its client. Escape or right-click cancels.")
+            }
+            _ => anyhow::bail!("unexpected kill selection response"),
+        },
         Command::Drag { cancel, paths } => {
             let request = if cancel {
                 weld_control::native::DragRequest::Cancel

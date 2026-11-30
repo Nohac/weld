@@ -12,6 +12,7 @@ mod input_admission;
 mod input_seat;
 mod keyboard;
 mod keyboard_focus;
+mod kill_selection;
 pub(crate) mod launch;
 mod layer;
 mod output;
@@ -48,6 +49,7 @@ pub use surface_tree::{
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
+    os::fd::AsFd,
     rc::Rc,
     sync::Arc,
     time::Instant,
@@ -110,6 +112,8 @@ const WELD_SOCKET_NAME: &str = "weld-0";
 
 /// Smithay state kept outside Bevy's ECS world.
 pub struct ServerState {
+    // Taken only while dispatch runs callbacks borrowing this state.
+    display: Option<Display<Self>>,
     pub display_handle: DisplayHandle,
     pub socket_name: OsString,
     compositor_state: CompositorState,
@@ -117,6 +121,8 @@ pub struct ServerState {
     gamma: gamma::GammaControl,
     _presentation_time: smithay::wayland::presentation::PresentationState,
     session_lock: session_lock::SessionLock,
+    picked_window: Option<(weld_client::InputPosition, SurfaceId)>,
+    kill_selection: kill_selection::KillSelection,
     file_drag: file_drag::FileDragState,
     toplevel_drags: toplevel_drag::ToplevelDrags,
     pointer_constraints: pointer_constraints::PointerConstraints,
@@ -324,13 +330,18 @@ impl ServerState {
 
         loop_handle
             .insert_source(
-                Generic::new(display, Interest::READ, Mode::Level),
-                move |_, display, state| {
-                    // SAFETY: calloop owns this source for the complete event-loop lifetime, so
-                    // the contained Display is not moved or accessed concurrently.
-                    let result = unsafe { display.get_mut() }.dispatch_clients(state);
-                    if let Err(error) = result {
-                        warn!(%error, "Wayland client dispatch failed");
+                Generic::new(
+                    display.as_fd().try_clone_to_owned()?,
+                    Interest::READ,
+                    Mode::Level,
+                ),
+                move |_, _, state| {
+                    if let Some(mut display) = state.display.take() {
+                        let result = display.dispatch_clients(state);
+                        state.display = Some(display);
+                        if let Err(error) = result {
+                            warn!(%error, "Wayland client dispatch failed");
+                        }
                     }
                     Ok(PostAction::Continue)
                 },
@@ -380,6 +391,7 @@ impl ServerState {
         let default_keymap = crate::input::KeyboardKeymap::compile(&Default::default())?;
         let keyboard_mapper = crate::input::KeyboardMapper::new(default_keymap.clone())?;
         let mut state = Self {
+            display: Some(display),
             display_handle,
             socket_name,
             compositor_state,
@@ -387,6 +399,8 @@ impl ServerState {
             _presentation_time: presentation_time,
             session_lock,
             toplevel_drags: Default::default(),
+            picked_window: None,
+            kill_selection: Default::default(),
             file_drag: file_drag::FileDragState::default(),
             pointer_constraints: pointer_constraints::PointerConstraints::default(),
             xdg_shell_state,

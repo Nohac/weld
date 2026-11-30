@@ -48,8 +48,13 @@ pub enum DragRequest {
     Cancel,
 }
 
+enum DesktopPointerRequest {
+    Drag(DragRequest),
+    PickClientToKill,
+}
+
 struct Pending {
-    request: DragRequest,
+    request: DesktopPointerRequest,
     deadline: Instant,
     reply: SyncSender<Result<(), String>>,
 }
@@ -63,6 +68,14 @@ pub struct DragController {
 
 impl DragController {
     pub fn request(&self, request: DragRequest) -> Result<()> {
+        self.submit(DesktopPointerRequest::Drag(request))
+    }
+
+    pub fn pick_client_to_kill(&self) -> Result<()> {
+        self.submit(DesktopPointerRequest::PickClientToKill)
+    }
+
+    fn submit(&self, request: DesktopPointerRequest) -> Result<()> {
         let (reply, response) = mpsc::sync_channel(1);
         self.sender
             .try_send(Pending {
@@ -70,13 +83,13 @@ impl DragController {
                 deadline: Instant::now() + REQUEST_TIMEOUT,
                 reply,
             })
-            .map_err(|_| anyhow::anyhow!("native drag service busy or unavailable"))?;
+            .map_err(|_| anyhow::anyhow!("desktop pointer service busy or unavailable"))?;
         self.wake
             .notify()
-            .context("could not wake drag service; outcome unknown")?;
+            .context("could not wake desktop pointer service; outcome unknown")?;
         response
             .recv_timeout(REQUEST_TIMEOUT)
-            .context("drag reply unavailable; use drag --cancel before retrying")?
+            .context("desktop pointer reply unavailable; outcome unknown")?
             .map_err(anyhow::Error::msg)
     }
 }
@@ -105,11 +118,16 @@ impl DragQueue {
     pub(crate) fn service(&self, server: &mut ServerState) {
         for pending in self.0.try_iter().take(8) {
             let result = if Instant::now() >= pending.deadline {
-                Err(anyhow::anyhow!("drag request expired before dispatch"))
+                Err(anyhow::anyhow!(
+                    "desktop pointer request expired before dispatch"
+                ))
             } else {
                 match pending.request {
-                    DragRequest::Begin(payload) => server.begin_file_drag(payload),
-                    DragRequest::Cancel => {
+                    DesktopPointerRequest::PickClientToKill => server.begin_kill_selection(),
+                    DesktopPointerRequest::Drag(DragRequest::Begin(payload)) => {
+                        server.begin_file_drag(payload)
+                    }
+                    DesktopPointerRequest::Drag(DragRequest::Cancel) => {
                         server.cancel_file_drag();
                         Ok(())
                     }

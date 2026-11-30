@@ -54,6 +54,7 @@ pub enum Request {
     Cancel,
     Devices,
     Revoke(String),
+    PickClientToKill,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Response {
@@ -371,6 +372,10 @@ impl Owner {
         Ok(match request {
             Request::Access(request) => request.execute(&self.access)?,
             Request::Run(request) => Response::Launched((self.native.launch)(request)?),
+            Request::PickClientToKill => {
+                (self.native.pick_client_to_kill)()?;
+                Response::Ok
+            }
             Request::Drag(request) => {
                 (self.native.drag)(request)?;
                 Response::Ok

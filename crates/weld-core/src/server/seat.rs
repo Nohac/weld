@@ -931,6 +931,7 @@ impl ServerState {
     }
 
     pub(super) fn release_host_input(&mut self, time: u32) {
+        self.cancel_kill_selection();
         self.cancel_toplevel_drag();
         self.cancel_file_drag();
         self.release_controller_input(None, time);

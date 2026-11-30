@@ -2,7 +2,7 @@
 
 mod transfer;
 
-use super::ServerState;
+use super::{ServerState, kill_selection::KillSelection};
 use crate::{input::SurfaceHit, runtime::drag::FileDragPayload};
 use anyhow::{Result, ensure};
 use smithay::{
@@ -93,19 +93,19 @@ impl Source for FileSource {
 }
 
 impl ServerState {
-    pub(crate) fn begin_file_drag(&mut self, payload: FileDragPayload) -> Result<()> {
-        self.poll_file_drag();
+    pub(super) fn check_desktop_pointer_available(&self) -> Result<()> {
+        ensure!(
+            !self.kill_selection_active(),
+            "window selection is already active"
+        );
         ensure!(!self.session_locked(), "session is locked");
         ensure!(
             self.file_drag.active.is_none(),
             "a file drag is already active"
         );
-        let position = self.file_drag.position.ok_or_else(|| {
-            anyhow::anyhow!("move the local pointer into the desktop before starting a drag")
-        })?;
         ensure!(
             self.file_drag.physical_buttons.is_empty(),
-            "release pointer buttons before starting a file drag"
+            "release pointer buttons first"
         );
         ensure!(
             !self
@@ -118,6 +118,15 @@ impl ServerState {
                         || input.touch_count.get() != 0)),
             "local input is busy with another grab"
         );
+        Ok(())
+    }
+
+    pub(crate) fn begin_file_drag(&mut self, payload: FileDragPayload) -> Result<()> {
+        self.poll_file_drag();
+        self.check_desktop_pointer_available()?;
+        let position = self.file_drag.position.ok_or_else(|| {
+            anyhow::anyhow!("move the local pointer into the desktop before starting a drag")
+        })?;
         let seat = self.local_input.native.clone();
         let pointer = seat
             .get_pointer()
@@ -317,6 +326,7 @@ impl ServerState {
             .and_then(|seat| self.input_for_native(seat));
         match &event.event {
             RawSeatEventKind::HostFocusLost => {
+                self.cancel_kill_selection();
                 self.file_drag.position = None;
                 self.file_drag.route = None;
                 self.cancel_toplevel_drag();
@@ -341,6 +351,7 @@ impl ServerState {
                 }
             }
             RawSeatEventKind::PointerLeft { position } => {
+                self.cancel_kill_selection();
                 self.file_drag.route = None;
                 if let Some(input) = drag_input {
                     self.apply_pointer_motion(&input, *position, None, None, event.time);
@@ -362,6 +373,17 @@ impl ServerState {
                     self.file_drag.physical_buttons.insert(*button);
                 } else {
                     self.file_drag.physical_buttons.remove(button);
+                }
+                if self.kill_selection_active() && *state == ButtonState::Pressed {
+                    self.file_drag.consumed_buttons.insert(*button);
+                    if button.0 == 0x110
+                        && let Some(position) = self.file_drag.position
+                    {
+                        self.kill_selection = KillSelection::Clicked(position);
+                    } else {
+                        self.cancel_kill_selection();
+                    }
+                    return true;
                 }
                 if let Some(input) = drag_input {
                     let position = position.unwrap_or(input.pointer_position.get());
@@ -419,10 +441,13 @@ impl ServerState {
                     }
                     return true;
                 }
-                if (self.file_drag_active() || self.toplevel_drags.seat().is_some())
+                if (self.kill_selection_active()
+                    || self.file_drag_active()
+                    || self.toplevel_drags.seat().is_some())
                     && *state == KeyboardKeyState::Pressed
                     && matches!(logical_key, Some(Key::Named(NamedKey::Escape)))
                 {
+                    self.cancel_kill_selection();
                     self.cancel_toplevel_drag();
                     self.file_drag.escape = Some(*keycode);
                     self.cancel_file_drag();

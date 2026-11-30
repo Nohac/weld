@@ -385,3 +385,52 @@ fn toplevel_drag_rejects_duplicate_source_reservations() {
     assert_eq!(error.object_id, manager.id().protocol_id());
     assert_eq!(error.code, wayland_protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::Error::InvalidSource as u32);
 }
+
+#[test]
+#[ignore = "uses a private Wayland socket; run serialized"]
+fn kill_selection_consumes_clicks_and_checks_the_pick_location() {
+    let mut f = Fixture::new();
+    let root = f.surface(1901);
+    let (id, _) = f.toplevel(&root);
+    root.attach(Some(&f.buffer()), 0, 0);
+    root.commit();
+    f.sync();
+    let position = InputPosition::new(10.0, 20.0);
+    let click = |server: &mut ServerState, code, state| {
+        server.dispatch_desktop_drag_input(&RawSeatEvent::new(
+            RawSeatEventKind::PointerButton {
+                position: Some(position),
+                button: LinuxButtonCode(code),
+                state,
+            },
+            1,
+        ))
+    };
+    f.server.begin_kill_selection().expect("arm");
+    assert!(click(&mut f.server, 0x111, ButtonState::Pressed));
+    assert!(click(&mut f.server, 0x111, ButtonState::Released));
+    assert!(!f.server.kill_selection_active());
+    f.server.begin_kill_selection().expect("rearm");
+    assert!(click(&mut f.server, 0x110, ButtonState::Pressed));
+    f.server
+        .publish_window_pick(Some((InputPosition::new(9.0, 20.0), id)));
+    assert!(click(&mut f.server, 0x110, ButtonState::Released));
+    f.sync();
+    f.server
+        .publish_window_pick(Some((position, SurfaceId::for_test(9999))));
+    f.server
+        .begin_kill_selection()
+        .expect("rearm on changed target");
+    assert!(click(&mut f.server, 0x110, ButtonState::Pressed));
+    f.server.publish_window_pick(Some((position, id)));
+    assert!(click(&mut f.server, 0x110, ButtonState::Released));
+    f.sync();
+    f.server.begin_kill_selection().expect("arm again");
+    assert!(click(&mut f.server, 0x110, ButtonState::Pressed));
+    f.server.publish_window_pick(Some((position, id)));
+    assert!(click(&mut f.server, 0x110, ButtonState::Released));
+    f.event_loop
+        .dispatch(Some(Duration::from_millis(10)), &mut f.server)
+        .expect("disconnect");
+    assert!(f.server.toplevels.get(id).is_none());
+}

@@ -64,6 +64,20 @@ pub use weld_input::{
     PointerShortcut, PointerShortcutAppExt, PointerShortcutId, PointerShortcutPressed,
 };
 
+/// Mapped occupant of the frontmost window projection picked by the local pointer.
+#[derive(bevy::prelude::Resource, Default)]
+pub struct PickedWindow(pub Option<crate::surface::SurfaceId>);
+
+pub(crate) fn picked_window(
+    world: &World,
+) -> Option<(weld_client::InputPosition, crate::surface::SurfaceId)> {
+    let position = world
+        .get_resource::<state::ProjectedPointerState>()?
+        .0
+        .host_position?;
+    Some((position, world.get_resource::<PickedWindow>()?.0?))
+}
+
 /// Collect configured shell effects.
 pub(crate) fn take_host_commands(world: &mut World) -> Vec<HostCommand> {
     shell_commands::take_commands(world)
