@@ -53,6 +53,10 @@ use wayland_protocols::{
     wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
     xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
 };
+use wayland_protocols_misc::server_decoration::client::{
+    org_kde_kwin_server_decoration::{self as kde, OrgKdeKwinServerDecoration},
+    org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager,
+};
 
 use wayland_protocols::xdg::toplevel_drag::v1::client::{
     xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, xdg_toplevel_drag_v1::XdgToplevelDragV1,
@@ -95,6 +99,7 @@ struct Observer {
         wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1,
     >,
     layer_configures: Vec<(u32, u32)>,
+    kde_manager: Option<OrgKdeKwinServerDecorationManager>,
     popup_configures: Vec<(i32, i32, i32, i32)>,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -176,6 +181,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Observer {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()))
                 }
                 "wl_subcompositor" => state.subsurfaces = Some(registry.bind(name, 1, qh, ())),
+                "org_kde_kwin_server_decoration_manager" => {
+                    state.kde_manager = Some(registry.bind(name, 1, qh, ()))
+                }
                 "xdg_wm_base" => state.shell = Some(registry.bind(name, version.min(6), qh, ())),
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional = Some(registry.bind(name, 1, qh, ()))
@@ -917,4 +925,59 @@ fn output_assignment_follows_attached_subtrees_and_scale_changes() {
     f.server.complete_frame_callbacks(frame);
     f.sync();
     assert_eq!(f.observer.frames, 2);
+}
+
+delegate_noop!(Observer: ignore OrgKdeKwinServerDecorationManager);
+delegate_noop!(Observer: ignore OrgKdeKwinServerDecoration);
+
+#[test]
+#[ignore = "uses a private Wayland socket; run serialized"]
+fn kde_decoration_follows_surface_across_role_creation_and_release() {
+    use weld_client::WindowDecoration::{ClientSide, ServerSide};
+    let mut f = Fixture::new();
+    let manager = f.observer.kde_manager.clone().expect("KDE manager");
+    let root = f.surface(81);
+    let decoration = manager.create(&root, &f.queue.handle(), ());
+    let (id, _) = f.toplevel(&root);
+    let mode = |f: &Fixture| {
+        f.server
+            .toplevels
+            .get(id)
+            .expect("registered window")
+            .decoration
+    };
+    assert_eq!(mode(&f), ServerSide);
+    for (request, expected) in [
+        (kde::Mode::Client, ClientSide),
+        (kde::Mode::None, ClientSide),
+        (kde::Mode::Server, ServerSide),
+    ] {
+        decoration.request_mode(request);
+        f.sync();
+        assert_eq!(mode(&f), expected);
+    }
+    decoration.release();
+    f.sync();
+    assert_eq!(mode(&f), ClientSide);
+
+    let other = f.surface(82);
+    let (other_id, _) = f.toplevel(&other);
+    assert_eq!(
+        f.server
+            .toplevels
+            .get(other_id)
+            .expect("ordinary window")
+            .decoration,
+        ClientSide
+    );
+    let _decoration = manager.create(&other, &f.queue.handle(), ());
+    f.sync();
+    assert_eq!(
+        f.server
+            .toplevels
+            .get(other_id)
+            .expect("decorated window")
+            .decoration,
+        ServerSide
+    );
 }

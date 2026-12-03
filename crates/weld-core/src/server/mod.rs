@@ -4,6 +4,7 @@ mod activation;
 mod adapter;
 mod capture;
 mod cursor;
+mod decoration;
 mod desktop_window;
 mod dmabuf;
 mod file_drag;
@@ -67,6 +68,7 @@ use smithay::{
             channel::{Channel, Event as ChannelEvent},
             generic::Generic,
         },
+        wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDefaultMode,
         wayland_server::{
             Client, Display, DisplayHandle,
             backend::{ClientData, ClientId as WaylandClientId, DisconnectReason},
@@ -83,6 +85,7 @@ use smithay::{
         pointer_gestures::PointerGesturesState,
         relative_pointer::RelativePointerManagerState,
         selection::{data_device::DataDeviceState, ext_data_control, wlr_data_control},
+        shell::kde::decoration::KdeDecorationState,
         shell::xdg::{XdgShellState, decoration::XdgDecorationState},
         shm::ShmState,
         socket::ListeningSocketSource,
@@ -135,6 +138,7 @@ pub struct ServerState {
     workspaces: workspace::WorkspaceProtocol,
     desktop_windows: desktop_window::DesktopWindowProtocol,
     _xdg_decoration_state: XdgDecorationState,
+    kde_decoration_state: KdeDecorationState,
     _cursor_shape_manager_state: CursorShapeManagerState,
     _pointer_gestures_state: PointerGesturesState,
     shm_state: ShmState,
@@ -232,6 +236,8 @@ impl ServerState {
         let xwayland = xwayland::XwaylandState::new(&display_handle);
         let layer_shell_state =
             smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(&display_handle);
+        let kde_decoration_state =
+            KdeDecorationState::new::<Self>(&display_handle, KdeDefaultMode::Server);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let pointer_gestures_state = PointerGesturesState::new::<Self>(&display_handle);
@@ -413,6 +419,7 @@ impl ServerState {
             desktop_windows: desktop_window::DesktopWindowProtocol::default(),
             gamma: gamma::GammaControl::default(),
             _xdg_decoration_state: xdg_decoration_state,
+            kde_decoration_state,
             _cursor_shape_manager_state: cursor_shape_manager_state,
             _pointer_gestures_state: pointer_gestures_state,
             shm_state,

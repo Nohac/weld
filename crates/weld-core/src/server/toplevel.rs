@@ -5,9 +5,7 @@ use std::{collections::HashMap, hash::Hash, sync::Arc};
 use smithay::{
     output::Output,
     reexports::{
-        wayland_protocols::xdg::{
-            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel,
-        },
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             Client, Resource,
             backend::ObjectId,
@@ -27,7 +25,7 @@ use smithay::{
         output::OutputHandler,
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData, decoration::XdgDecorationHandler,
+            XdgToplevelSurfaceData,
         },
         shm::{ShmHandler, ShmState},
     },
@@ -362,27 +360,6 @@ impl ServerState {
         tracing::trace!(target: "weld_surface_diag", ?surface, ?requested, changed,
             layout = ?toplevel.layout, "staged client size");
         changed
-    }
-
-    fn record_server_side_decoration(&mut self, surface: &ToplevelSurface) {
-        let Some(surface_id) = self.toplevels.id_for_surface(surface.wl_surface()) else {
-            return;
-        };
-        let Some(toplevel) = self.toplevels.get_mut(surface_id) else {
-            return;
-        };
-        if toplevel.decoration == WindowDecoration::ServerSide {
-            return;
-        }
-        toplevel.decoration = WindowDecoration::ServerSide;
-        self.pending_surface_events.push_back(PendingSurfaceEvent {
-            surface: surface_id,
-            kind: PendingSurfaceEventKind::Role(ClientSurfaceRole::Toplevel(ClientToplevelState {
-                parent: toplevel.parent,
-                decoration: WindowDecoration::ServerSide,
-                hints: toplevel.hints,
-            })),
-        });
     }
 
     pub(super) fn send_all_surface_scales(&self) {
@@ -989,10 +966,11 @@ impl XdgShellHandler for ServerState {
             return;
         };
         let surface_handle = surface.clone();
+        let decoration = super::decoration::initial_decoration(surface.wl_surface());
         let state = ToplevelState {
             geometry_origin: None,
             surface: WindowSurface::Xdg(surface),
-            decoration: WindowDecoration::ClientSide,
+            decoration,
             parent: None,
             hints: Default::default(),
             layout: Default::default(),
@@ -1017,7 +995,7 @@ impl XdgShellHandler for ServerState {
             surface: id,
             kind: PendingSurfaceEventKind::Role(ClientSurfaceRole::Toplevel(ClientToplevelState {
                 parent: None,
-                decoration: WindowDecoration::ClientSide,
+                decoration,
                 hints: Default::default(),
             })),
         });
@@ -1174,40 +1152,6 @@ impl ServerState {
                         .with_local_launch_id(launch_id),
                 ),
             });
-        }
-    }
-}
-
-fn stage_server_side_decoration(toplevel: &ToplevelSurface) {
-    toplevel.with_pending_state(|state| {
-        state.decoration_mode = Some(Mode::ServerSide);
-    });
-}
-
-impl XdgDecorationHandler for ServerState {
-    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        stage_server_side_decoration(&toplevel);
-        self.record_server_side_decoration(&toplevel);
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
-    }
-
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: Mode) {
-        stage_server_side_decoration(&toplevel);
-        self.record_server_side_decoration(&toplevel);
-        if toplevel.is_initial_configure_sent() {
-            // Respond even when the client requested client-side decorations and the
-            // compositor's server-side mode therefore did not change.
-            toplevel.send_configure();
-        }
-    }
-
-    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        stage_server_side_decoration(&toplevel);
-        self.record_server_side_decoration(&toplevel);
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
         }
     }
 }

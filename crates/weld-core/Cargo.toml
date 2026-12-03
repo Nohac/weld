@@ -6,7 +6,7 @@ publish.workspace = true
 
 [features]
 profiling-tracy = []
-test-support = ["weld-client/test-support"]
+test-support = ["weld-client/test-support", "dep:wayland-protocols-misc"]
 
 [dependencies]
 weld-system.workspace = true
@@ -35,6 +35,7 @@ smithay-drm-extras.workspace = true
 tempfile = "3"
 tracing.workspace = true
 url = "2.5"
+wayland-protocols-misc = { version = "=0.3.12", features = ["client"], optional = true }
 wayland-sys = { version = "0.31.11", features = ["client", "dlopen"] }
 weld-client.workspace = true
 weld-input.workspace = true
@@ -50,6 +51,7 @@ clap.workspace = true
 tracing-subscriber.workspace = true
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
+wayland-protocols-misc = { version = "=0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 
 [[example]]

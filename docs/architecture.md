@@ -1532,10 +1532,13 @@ The eventual input-settings API must preserve global, device-type, and
 device-specific locality. Nested mode continues to use motion transformed by
 the parent compositor, and Winit does not expose the parent Wayland gesture
 stream.
-Weld advertises `xdg-decoration` and answers decoration
-objects with server-side mode. Creating a decoration object opts a client into
-Weld's server-side frame; clients that do not bind the global retain their own
-decorations and are presented without duplicate shell chrome. A late
+
+Weld advertises `xdg-decoration` and configures its decoration objects in
+server-side mode. The legacy KDE server-decoration manager also advertises
+server-side mode by default so GTK 3 can omit its default titlebar. Weld honors
+explicit KDE client-side and undecorated requests, including those made before
+the XDG toplevel exists. Surfaces without a decoration object keep client-side
+ownership. A late
 decoration decision swaps the client- or server-decoration presentation while
 the durable `ManagedWindow`, desired geometry, stacking, focus, occupant, and
 backing assets remain intact. Presentation insets adjust outer desired geometry
