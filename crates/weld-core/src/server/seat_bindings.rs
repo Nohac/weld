@@ -68,15 +68,54 @@ impl ServerState {
         let Some(input) = self.remote_inputs.get(&controller) else {
             return;
         };
-        let mut publications = input.publications.borrow_mut();
-        if publications.iter().any(|(owner, _)| owner == client) {
-            return;
+        if !input
+            .publications
+            .borrow()
+            .iter()
+            .any(|(owner, _)| owner == client)
+        {
+            self.publish_input_to(input, client);
         }
+    }
+
+    fn publish_input_to(&self, input: &InputSeat, client: &Client) {
         let owner = client.id();
         let global = input
             .native
             .create_global_with_filter(&self.display_handle, move |client| client.id() == owner);
-        publications.push((client.clone(), global));
+        input
+            .publications
+            .borrow_mut()
+            .push((client.clone(), global));
+    }
+
+    // A newest-seat-only client needs a live desktop global to bind when its
+    // last input seat disappears. Limit repeat announcements to that connection.
+    fn readvertise_desktop_input(&self, client: &Client) {
+        self.local_input
+            .publications
+            .borrow_mut()
+            .retain(|(owner, global)| {
+                if owner == client {
+                    self.display_handle.remove_global::<Self>(global.clone());
+                    return false;
+                }
+                true
+            });
+        self.publish_input_to(&self.local_input, client);
+    }
+
+    fn sole_keyboard_pointer_binding(&self, client: &Client) -> Option<&InputBinding> {
+        let mut bindings = self.input_bindings.iter().filter(|binding| {
+            binding.client == *client
+                && (binding.input.bound(client, Device::Keyboard)
+                    || binding.input.bound(client, Device::Pointer))
+        });
+        let only = bindings.next()?;
+        (bindings.next().is_none()
+            && only.input.bound(client, Device::Keyboard)
+            && only.input.bound(client, Device::Pointer))
+        .then_some(only)
     }
 
     fn move_selection_group(input: &Seat<Self>, next: Seat<Self>) {
@@ -91,12 +130,14 @@ impl ServerState {
         while index < self.input_bindings.len() {
             let binding = &self.input_bindings[index];
             if binding.published == Some(controller) {
-                let binding = self.input_bindings.remove(index);
-                let mut native = binding.input.native.clone();
-                native.remove_pointer();
-                native.remove_touch();
-                native.remove_keyboard();
-                self.seat_state.remove_seat(&native);
+                let recover_desktop = self
+                    .sole_keyboard_pointer_binding(&binding.client)
+                    .filter(|only| Rc::ptr_eq(&only.input, &binding.input))
+                    .map(|only| only.client.clone());
+                self.remove_input_binding(index);
+                if let Some(client) = recover_desktop {
+                    self.readvertise_desktop_input(&client);
+                }
             } else {
                 if binding.input.controller.get() == Some(controller) {
                     let input = binding.input.clone();
@@ -111,7 +152,7 @@ impl ServerState {
 
     pub(super) fn cleanup_input_bindings(&mut self) {
         let backend = self.display_handle.backend_handle();
-        for input in self.remote_inputs.values() {
+        for input in std::iter::once(&self.local_input).chain(self.remote_inputs.values()) {
             input.publications.borrow_mut().retain(|(client, global)| {
                 if backend.get_client_data(client.id()).is_ok() {
                     true
@@ -130,28 +171,33 @@ impl ServerState {
                 index += 1;
                 continue;
             }
-            let input = self.input_bindings[index].input.clone();
-            self.release_seat_input(&input, self.event_time());
-            self.focus_seat(&input, None);
-            for logical in std::iter::once(&self.local_input).chain(self.remote_inputs.values()) {
-                for route in [&logical.keyboard_binding, &logical.pointer_binding] {
-                    if route
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|held| Rc::ptr_eq(held, &input))
-                    {
-                        route.borrow_mut().take();
-                    }
-                }
-            }
-            let mut native = input.native.clone();
-            native.remove_pointer();
-            native.remove_touch();
-            native.remove_keyboard();
-            self.seat_state.remove_seat(&native);
-            self.input_bindings.remove(index);
+            self.remove_input_binding(index);
         }
     }
+
+    fn remove_input_binding(&mut self, index: usize) {
+        let input = self.input_bindings[index].input.clone();
+        self.release_seat_input(&input, self.event_time());
+        self.focus_seat(&input, None);
+        for logical in std::iter::once(&self.local_input).chain(self.remote_inputs.values()) {
+            for route in [&logical.keyboard_binding, &logical.pointer_binding] {
+                if route
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|held| Rc::ptr_eq(held, &input))
+                {
+                    route.borrow_mut().take();
+                }
+            }
+        }
+        let mut native = input.native.clone();
+        native.remove_pointer();
+        native.remove_touch();
+        native.remove_keyboard();
+        self.seat_state.remove_seat(&native);
+        self.input_bindings.remove(index);
+    }
+
     pub(super) fn bind_input_seat(
         &mut self,
         client: &Client,
@@ -263,6 +309,12 @@ impl ServerState {
                         && binding.published.is_none()
                         && binding.input.bound(&client, device)
                 })
+            })
+            .or_else(|| {
+                if controller.is_some() || matches!(device, Device::Touch) {
+                    return None;
+                }
+                self.sole_keyboard_pointer_binding(&client)
             })?;
         let input = candidate.input.clone();
         if input.controller.get() != controller {

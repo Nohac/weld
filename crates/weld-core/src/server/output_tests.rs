@@ -158,6 +158,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Observer {
                         state.input.deferred.push((registry.clone(), name, version));
                         return;
                     }
+                    if state.input.newest_only {
+                        if let Some(keyboard) = state.input.keyboard.take() {
+                            keyboard.release();
+                        }
+                        for (_, pointer) in state.constraints.pointers.drain() {
+                            pointer.release();
+                        }
+                        for seat in state.selection.seats.drain(..) {
+                            seat.release();
+                        }
+                    }
                     let seat = registry.bind::<wayland_client::protocol::wl_seat::WlSeat, _, _>(
                         name,
                         version.min(10),

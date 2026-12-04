@@ -12,6 +12,8 @@ use weld_client::{
 #[derive(Default)]
 pub(super) struct Probe {
     pub first_only: bool,
+    pub newest_only: bool,
+    pub keyboard: Option<wl_keyboard::WlKeyboard>,
     pub last_button_serial: Option<u32>,
     pub deferred: Vec<(wayland_client::protocol::wl_registry::WlRegistry, u32, u32)>,
     names: HashMap<u32, String>,
@@ -220,7 +222,7 @@ impl Dispatch<wl_seat::WlSeat, u32> for Observer {
                 capabilities: WEnum::Value(capabilities),
             } => {
                 if capabilities.contains(wl_seat::Capability::Keyboard) {
-                    seat.get_keyboard(qh, *id);
+                    state.input.keyboard = Some(seat.get_keyboard(qh, *id));
                 }
                 if capabilities.contains(wl_seat::Capability::Pointer) {
                     let pointer = seat.get_pointer(qh, *id);

@@ -83,6 +83,147 @@ fn fallback_holds_reject_whole_conflicting_sequences_and_disconnect_releases() {
     assert_eq!(f.observer.input.keys.len(), 6);
 }
 
+#[test]
+#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
+fn newest_seat_client_accepts_local_handoff_and_recovers_after_peer_disconnect() {
+    let mut f = Fixture::new();
+    f.observer.input.newest_only = true;
+    let surface = f.surface(803);
+    let (window, _) = f.toplevel(&surface);
+    surface.attach(Some(&f.buffer()), 0, 0);
+    surface.commit();
+    f.sync();
+    let peer = ClientInputController {
+        adapter: ClientSourceId::new(9),
+        connection: 1,
+    };
+    // Repeat the cycle to exercise replacement of the private desktop announcement.
+    for _ in 0..2 {
+        f.server.remote_input(peer).expect("peer");
+        f.server.route_controller_focus(Some(peer), Some(window));
+        for _ in 0..3 {
+            f.sync();
+        }
+        f.server.route_controller_focus(Some(peer), Some(window));
+        f.observer.input.keys.clear();
+        f.observer.input.buttons.clear();
+        f.server
+            .route_controller_input(Some(peer), key(window, KeyboardKeyState::Pressed));
+        f.server.route_controller_focus(None, Some(window));
+        f.server
+            .route_controller_input(None, button(window, ButtonState::Pressed));
+        f.server
+            .route_controller_input(None, button(window, ButtonState::Released));
+        f.server
+            .route_controller_input(Some(peer), key(window, KeyboardKeyState::Released));
+        f.sync();
+        assert_eq!(f.observer.input.keys.len(), 2);
+        assert!(
+            f.observer.input.buttons.is_empty(),
+            "remote hold protects the context"
+        );
+        let mut hover = button(window, ButtonState::Pressed);
+        hover.event = weld_client::InputEventKind::PointerMotion {
+            position: weld_client::InputPosition::new(1.0, 1.0),
+            relative: None,
+        };
+        f.server.route_controller_input(None, hover);
+        let binding = f
+            .server
+            .input_bindings
+            .iter()
+            .find(|binding| binding.published == Some(peer))
+            .expect("peer binding");
+        assert_eq!(
+            binding.input.controller.get(),
+            Some(peer),
+            "hover preserves ownership"
+        );
+        let peer_seat = f.observer.input.keys[0].0;
+        f.server.route_controller_focus(None, Some(window));
+        f.server
+            .route_controller_input(None, key(window, KeyboardKeyState::Pressed));
+        f.server
+            .route_controller_input(None, key(window, KeyboardKeyState::Released));
+        f.server
+            .route_controller_input(None, button(window, ButtonState::Pressed));
+        f.sync();
+        assert_eq!(f.observer.input.keys.len(), 4);
+        assert_eq!(f.observer.input.keys[3].0, peer_seat);
+        assert_eq!(f.observer.input.buttons.len(), 1);
+        assert_eq!(f.observer.input.buttons[0].0, peer_seat);
+
+        f.server.retire_remote_seat(peer);
+        for _ in 0..3 {
+            f.sync();
+        }
+        assert_eq!(f.server.local_input.publications.borrow().len(), 1);
+        assert_eq!(
+            f.observer.input.buttons.len(),
+            2,
+            "retirement released the held button"
+        );
+        f.server
+            .route_controller_input(None, button(window, ButtonState::Released));
+        f.server
+            .route_controller_input(None, button(window, ButtonState::Pressed));
+        f.server
+            .route_controller_input(None, button(window, ButtonState::Released));
+        f.server
+            .route_controller_input(None, key(window, KeyboardKeyState::Pressed));
+        f.server
+            .route_controller_input(None, key(window, KeyboardKeyState::Released));
+        f.sync();
+        assert_eq!(f.observer.input.buttons.len(), 4);
+        assert_eq!(f.observer.input.keys.len(), 6);
+        let desktop_seat = f.observer.input.keys[5].0;
+        assert_ne!(peer_seat, desktop_seat);
+        assert_eq!(f.observer.input.buttons[3].0, desktop_seat);
+    }
+}
+
+#[test]
+#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
+fn local_handoff_does_not_choose_between_peer_bindings() {
+    let mut f = Fixture::new();
+    let surface = f.surface(804);
+    let (window, _) = f.toplevel(&surface);
+    surface.attach(Some(&f.buffer()), 0, 0);
+    surface.commit();
+    f.sync();
+    for connection in 1..=2 {
+        // Drop the desktop devices for the first peer, then retain both peers.
+        f.observer.input.newest_only = connection == 1;
+        let peer = ClientInputController {
+            adapter: ClientSourceId::new(9),
+            connection,
+        };
+        f.server.remote_input(peer).expect("peer");
+        f.server.advertise_remote_input(peer, &f.client);
+        for _ in 0..3 {
+            f.sync();
+        }
+        f.server.route_controller_focus(Some(peer), Some(window));
+        f.server
+            .route_controller_input(Some(peer), key(window, KeyboardKeyState::Pressed));
+        f.server
+            .route_controller_input(Some(peer), key(window, KeyboardKeyState::Released));
+    }
+    f.server.route_controller_focus(None, Some(window));
+    f.server
+        .route_controller_input(None, key(window, KeyboardKeyState::Pressed));
+    f.server
+        .route_controller_input(None, key(window, KeyboardKeyState::Released));
+    f.server
+        .route_controller_input(None, button(window, ButtonState::Pressed));
+    f.server
+        .route_controller_input(None, button(window, ButtonState::Released));
+    f.sync();
+    assert_eq!(f.observer.input.keys.len(), 4);
+    assert_ne!(f.observer.input.keys[0].0, f.observer.input.keys[2].0);
+    assert!(f.observer.input.buttons.is_empty());
+}
+
 fn selected_mimes(f: &Fixture) -> Vec<String> {
     let probe = &f.observer.selection;
     probe

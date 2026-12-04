@@ -596,7 +596,12 @@ Smithay bind hook supplies a stable private context for each (client connection,
 advertised seat). Native peer routing waits for both keyboard and pointer bindings
 so focus and grabs share a context; otherwise it uses that application's original
 desktop context. This supports
-first-seat-only applications without disturbing unrelated applications. Each
+first-seat-only applications without disturbing unrelated applications. When a
+client drops its desktop devices and keeps a single peer keyboard and pointer,
+local takeover can borrow that context under the same ownership and grab rules.
+On peer retirement, Weld releases its holds and advertises the desktop seat
+again to that client so it can rebind. Repeated recoveries replace the previous
+private desktop announcement. Each
 context owns focus, button/key holds, popup grabs, repeat policy and cursor intent.
 Both routes use the same native delivery code.
 
