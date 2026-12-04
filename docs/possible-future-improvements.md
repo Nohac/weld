@@ -23,6 +23,16 @@ wgpu-hal, Vulkan, KMS, or DMA-BUF details.
 
 ## Candidate investigations
 
+### Isolate hardware video encoding from the compositor
+
+During the December 3 AMD VCN reset, Mesa aborted in Weld's VA-API encoding
+worker and the compositor exited with it. Investigate running the encoder and
+its driver context in a helper process. Bound the number of outstanding frames
+and the time a helper can hold one. On helper exit or timeout, retire the
+affected stream and reclaim its frame leases once the buffers are safe to reuse.
+Verify that an aborted or stalled helper leaves the compositor responsive to
+local clients. Recovery from a device-wide GPU reset needs separate testing.
+
 ### Smithay-managed output buffers beyond the first direct target
 
 Weld now lets DRM/GBM allocate scanout buffers and binds each leased image
