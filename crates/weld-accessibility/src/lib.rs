@@ -11,7 +11,7 @@ pub use reader::inspect;
 pub async fn enable_session() -> anyhow::Result<()> {
     tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        atspi::connection::set_session_accessibility(true),
+        atspi_connection::set_session_accessibility(true),
     )
     .await??;
     Ok(())

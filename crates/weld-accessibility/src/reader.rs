@@ -3,10 +3,11 @@
 use crate::{Bounds, Node, Query, Snapshot, Status};
 use anyhow::{Context, Result, ensure};
 use atspi::{
-    AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role,
+    CoordType, Interface, ObjectRefOwned, Role,
     proxy::{accessible::ObjectRefExt, action::ActionProxy, component::ComponentProxy},
     zbus::{Connection, fdo::DBusProxy, proxy::CacheProperties},
 };
+use atspi_connection::AccessibilityConnection;
 use std::{
     collections::{HashSet, VecDeque},
     future::Future,

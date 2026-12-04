@@ -6,7 +6,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-atspi = { version = "0.30", default-features = false, features = ["connection", "proxies", "zbus"] }
+atspi = { version = "0.30", default-features = false, features = ["proxies", "zbus"] }
+# Each inspection uses the registry bus. Enabling p2p starts a detached peer listener per request.
+atspi-connection = { version = "0.14", default-features = false }
 schemars = "1"
 serde.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "rt"] }
