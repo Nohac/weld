@@ -3,10 +3,12 @@
 use std::collections::VecDeque;
 
 use bevy::ecs::world::World;
+use weld_core::InputDisposition;
 
 use super::{
     filter_global_shortcut_event, filter_pointer_shortcut_event, filter_virtual_terminal_event,
-    raw::{RawSeatEvent, RawSeatEventKind},
+    raw::{InputPosition, RawSeatEvent, RawSeatEventKind},
+    routing::PointerInteriorFastPath,
 };
 
 pub(super) const INPUT_BURST_CAPACITY: usize = 64;
@@ -17,20 +19,33 @@ pub(super) const INPUT_BURST_CAPACITY: usize = 64;
 /// application update, so only its latest position and timestamp are retained.
 /// Every discrete transition remains an ordering barrier and the queue grows
 /// rather than dropping input when a burst exceeds its initial capacity.
+///
+/// When a pointer motion event stays strictly inside the currently focused
+/// client surface's [`PointerInteriorFastPath`], it is held in
+/// `deferred_interior_motion` instead of waking Bevy immediately and flushed
+/// before any discrete event or the next application update.
 pub(crate) struct ApplicationInputBuffer {
     events: VecDeque<RawSeatEvent>,
+    deferred_interior_motion: Option<RawSeatEvent>,
+    fast_path: Option<PointerInteriorFastPath>,
 }
 
 impl Default for ApplicationInputBuffer {
     fn default() -> Self {
         Self {
             events: VecDeque::with_capacity(INPUT_BURST_CAPACITY),
+            deferred_interior_motion: None,
+            fast_path: None,
         }
     }
 }
 
 impl ApplicationInputBuffer {
-    pub(crate) fn enqueue(&mut self, world: &mut World, event: RawSeatEvent) -> bool {
+    pub(crate) fn enqueue(
+        &mut self,
+        world: &mut World,
+        mut event: RawSeatEvent,
+    ) -> InputDisposition {
         let consumed = filter_global_shortcut_event(world, &event)
             | filter_virtual_terminal_event(world, &event)
             | filter_pointer_shortcut_event(world, &event);
@@ -46,6 +61,38 @@ impl ApplicationInputBuffer {
                 "host pointer button filtered"
             );
         }
+        if !consumed
+            && self.events.is_empty()
+            && let RawSeatEventKind::PointerMotion { position, .. } = event.event
+            && self
+                .fast_path
+                .as_ref()
+                .is_some_and(|fast_path| fast_path.contains(position))
+        {
+            match &mut self.deferred_interior_motion {
+                None => {
+                    self.deferred_interior_motion = Some(event);
+                    return InputDisposition::forward_only();
+                }
+                Some(previous) => {
+                    if let (
+                        RawSeatEventKind::PointerMotion {
+                            relative: older, ..
+                        },
+                        RawSeatEventKind::PointerMotion {
+                            relative: newer, ..
+                        },
+                    ) = (&previous.event, &mut event.event)
+                        && let Some(merged) = weld_client::RelativeMotion::coalesce(*newer, *older)
+                    {
+                        *newer = merged;
+                        *previous = event;
+                        return InputDisposition::forward_only();
+                    }
+                }
+            }
+        }
+        self.flush_deferred();
         if !matches!(
             event.event,
             RawSeatEventKind::Keyboard {
@@ -55,7 +102,33 @@ impl ApplicationInputBuffer {
         ) {
             self.push(event);
         }
-        !consumed
+        if consumed {
+            InputDisposition::consume()
+        } else {
+            InputDisposition::forward_and_wake()
+        }
+    }
+
+    pub(crate) fn refresh_fast_path(&mut self, world: &World) {
+        self.fast_path = PointerInteriorFastPath::compute(world);
+    }
+
+    pub(crate) fn invalidate_fast_path(&mut self) {
+        self.fast_path = None;
+    }
+
+    pub(crate) fn latest_pointer_position(&self) -> Option<InputPosition> {
+        let event = self.deferred_interior_motion.as_ref()?;
+        match event.event {
+            RawSeatEventKind::PointerMotion { position, .. } => Some(position),
+            _ => None,
+        }
+    }
+
+    pub(super) fn flush_deferred(&mut self) {
+        if let Some(event) = self.deferred_interior_motion.take() {
+            self.push(event);
+        }
     }
 
     fn push(&mut self, mut event: RawSeatEvent) {
@@ -78,6 +151,7 @@ impl ApplicationInputBuffer {
     }
 
     pub(super) fn events_mut(&mut self) -> &mut VecDeque<RawSeatEvent> {
+        self.flush_deferred();
         &mut self.events
     }
 
@@ -188,6 +262,58 @@ mod tests {
         assert_eq!(
             input.events.back().map(|event| event.time),
             Some(INPUT_BURST_CAPACITY as u32 * 2 - 1)
+        );
+    }
+
+    #[test]
+    fn interior_pointer_motion_defers_without_waking_and_flushes_on_boundary_or_button() {
+        let mut world = World::new();
+        let mut input = ApplicationInputBuffer::default();
+        input.fast_path = Some(PointerInteriorFastPath::for_test(
+            bevy::math::Rect::from_corners(
+                bevy::math::Vec2::new(10.0, 10.0),
+                bevy::math::Vec2::new(200.0, 200.0),
+            ),
+            vec![bevy::math::Rect::from_corners(
+                bevy::math::Vec2::new(80.0, 10.0),
+                bevy::math::Vec2::new(120.0, 60.0),
+            )],
+        ));
+
+        assert_eq!(
+            input.enqueue(&mut world, motion(30.0, 1)),
+            InputDisposition::forward_only()
+        );
+        assert_eq!(
+            input.enqueue(&mut world, motion(45.0, 2)),
+            InputDisposition::forward_only()
+        );
+        assert_eq!(input.len(), 0);
+        assert_eq!(
+            input.latest_pointer_position(),
+            Some(InputPosition::new(45.0, 20.0))
+        );
+
+        // Entering an occluder flushes the coalesced interior motion first and wakes policy.
+        assert_eq!(
+            input.enqueue(&mut world, motion(100.0, 3)),
+            InputDisposition::forward_and_wake()
+        );
+        assert_eq!(input.events, VecDeque::from([motion(100.0, 3)]));
+
+        // Clear events, defer again, then verify a button preserves the ordering barrier.
+        input.events.clear();
+        assert_eq!(
+            input.enqueue(&mut world, motion(50.0, 4)),
+            InputDisposition::forward_only()
+        );
+        assert_eq!(
+            input.enqueue(&mut world, button(ButtonState::Pressed, 5)),
+            InputDisposition::forward_and_wake()
+        );
+        assert_eq!(
+            input.events,
+            VecDeque::from([motion(50.0, 4), button(ButtonState::Pressed, 5)])
         );
     }
 }

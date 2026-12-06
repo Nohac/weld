@@ -94,8 +94,8 @@ impl HostPolicy for Policy {
         self.observations.events.fetch_add(1, Ordering::Relaxed);
         CompositionDemand::Ordinary
     }
-    fn enqueue_input_event(&mut self, _: RawSeatEvent) -> bool {
-        true
+    fn enqueue_input_event(&mut self, _: RawSeatEvent) -> weld_core::InputDisposition {
+        weld_core::InputDisposition::forward_and_wake()
     }
     fn advance_main(&mut self, _: u32) -> bool {
         let advances = self.observations.advances.fetch_add(1, Ordering::Relaxed) + 1;

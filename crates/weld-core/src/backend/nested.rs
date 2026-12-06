@@ -292,13 +292,13 @@ impl NativeDriver<NestedEvent> for NestedDriver {
             self.frame_state.request_present();
         }
         if input_pending {
-            self.frame_state.request_update();
             let _input_span = tracing::trace_span!(
                 target: crate::PROFILE_TARGET,
                 "nested_host_input_ingress"
             )
             .entered();
             let mut event_count = 0_usize;
+            let mut wake_policy = false;
             for event in self.host.input.drain() {
                 let event = state.data.server.resolve_input(event);
                 let event = state
@@ -306,14 +306,16 @@ impl NativeDriver<NestedEvent> for NestedDriver {
                     .server
                     .constrain_local_input(event, state.clients.active_pointer_route());
                 if state.data.server.dispatch_desktop_drag_input(&event) {
+                    wake_policy = true;
                     continue;
                 }
-                let forward = shell.enqueue_input_event(event.clone());
+                let disposition = shell.enqueue_input_event(event.clone());
+                wake_policy |= disposition.wake_policy;
                 state
                     .data
                     .server
                     .suppress_local_modifiers(shell.suppressed_local_modifiers());
-                if forward {
+                if disposition.forward {
                     state
                         .clients
                         .dispatch_unconsumed_input(event.into_runtime());
@@ -321,9 +323,13 @@ impl NativeDriver<NestedEvent> for NestedDriver {
                 }
                 event_count += 1;
             }
+            if wake_policy {
+                self.frame_state.request_update();
+            }
             tracing::trace!(
                 target: crate::PROFILE_TARGET,
                 event_count,
+                wake_policy,
                 "host input batch"
             );
         }

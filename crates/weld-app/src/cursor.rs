@@ -133,6 +133,12 @@ pub(crate) fn take_cursor_update(
     tracker.take_changed(settings, resolved.appearance, resolved.override_client)
 }
 
+pub(crate) fn has_cursor_override(world: &bevy::ecs::world::World) -> bool {
+    world
+        .get_resource::<ResolvedCursor>()
+        .is_some_and(|resolved| resolved.override_client)
+}
+
 #[derive(SystemParam)]
 struct CursorHierarchyQueries<'w, 's> {
     cursor_icons: Query<'w, 's, &'static CursorIcon>,

@@ -171,13 +171,16 @@ impl NativeDriver<()> for Driver {
                     self.started.elapsed().as_millis() as u32,
                 );
                 let event = state.data.server.resolve_input(event);
-                if app.enqueue_input_event(event.clone()) {
+                let disposition = app.enqueue_input_event(event.clone());
+                if disposition.forward {
                     state
                         .clients
                         .dispatch_unconsumed_input(event.into_runtime());
                     state.data.server.apply_pending_client_work();
                 }
-                self.clock.request_update();
+                if disposition.wake_policy {
+                    self.clock.request_update();
+                }
                 self.input_sequence += 1;
                 batch += 1;
                 self.next_input += period;
@@ -214,7 +217,7 @@ impl NativeDriver<()> for Driver {
                     },
                     self.started.elapsed().as_millis() as u32,
                 ));
-                if app.enqueue_input_event(event.clone()) {
+                if app.enqueue_input_event(event.clone()).forward {
                     state
                         .clients
                         .dispatch_unconsumed_input(event.into_runtime());

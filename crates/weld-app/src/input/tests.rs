@@ -150,14 +150,22 @@ fn shortcut_repeats_are_consumed_without_retriggering_or_buffering() {
             10,
         )
     };
-    assert!(buffer.enqueue(
-        app.world_mut(),
-        event(125, weld_client::KeyboardKeyState::Pressed)
-    ));
-    assert!(!buffer.enqueue(
-        app.world_mut(),
-        event(33, weld_client::KeyboardKeyState::Pressed)
-    ));
+    assert!(
+        buffer
+            .enqueue(
+                app.world_mut(),
+                event(125, weld_client::KeyboardKeyState::Pressed)
+            )
+            .forward
+    );
+    assert!(
+        !buffer
+            .enqueue(
+                app.world_mut(),
+                event(33, weld_client::KeyboardKeyState::Pressed)
+            )
+            .forward
+    );
     assert_eq!(
         app.world()
             .resource::<Messages<GlobalShortcutPressed>>()
@@ -167,20 +175,28 @@ fn shortcut_repeats_are_consumed_without_retriggering_or_buffering() {
     app.world_mut()
         .resource_mut::<Messages<GlobalShortcutPressed>>()
         .clear();
-    assert!(!buffer.enqueue(
-        app.world_mut(),
-        event(33, weld_client::KeyboardKeyState::Repeated)
-    ));
+    assert!(
+        !buffer
+            .enqueue(
+                app.world_mut(),
+                event(33, weld_client::KeyboardKeyState::Repeated)
+            )
+            .forward
+    );
     assert!(
         app.world()
             .resource::<Messages<GlobalShortcutPressed>>()
             .is_empty()
     );
     assert_eq!(buffer.len(), 2);
-    assert!(!buffer.enqueue(
-        app.world_mut(),
-        event(33, weld_client::KeyboardKeyState::Released)
-    ));
+    assert!(
+        !buffer
+            .enqueue(
+                app.world_mut(),
+                event(33, weld_client::KeyboardKeyState::Released)
+            )
+            .forward
+    );
 }
 
 fn enqueue_host_input(app: &mut App, event: RawSeatEvent) -> bool {
@@ -253,26 +269,34 @@ fn coalesced_pointer_motion_reports_the_aggregate_frame_delta() {
     );
 
     let mut input = ApplicationInputBuffer::default();
-    assert!(input.enqueue(
-        app.world_mut(),
-        RawSeatEvent::new(
-            RawSeatEventKind::PointerMotion {
-                relative: None,
-                position: InputPosition::new(20.0, 25.0),
-            },
-            2,
-        )
-    ));
-    assert!(input.enqueue(
-        app.world_mut(),
-        RawSeatEvent::new(
-            RawSeatEventKind::PointerMotion {
-                relative: None,
-                position: InputPosition::new(35.0, 50.0),
-            },
-            3,
-        )
-    ));
+    assert!(
+        input
+            .enqueue(
+                app.world_mut(),
+                RawSeatEvent::new(
+                    RawSeatEventKind::PointerMotion {
+                        relative: None,
+                        position: InputPosition::new(20.0, 25.0),
+                    },
+                    2,
+                )
+            )
+            .forward
+    );
+    assert!(
+        input
+            .enqueue(
+                app.world_mut(),
+                RawSeatEvent::new(
+                    RawSeatEventKind::PointerMotion {
+                        relative: None,
+                        position: InputPosition::new(35.0, 50.0),
+                    },
+                    3,
+                )
+            )
+            .forward
+    );
     enqueue_application_input_batch(app.world_mut(), &mut input);
     app.update();
 
@@ -290,16 +314,18 @@ fn application_buffer_retains_less_motion_without_changing_forward_decisions() {
     let mut input = ApplicationInputBuffer::default();
     let forwarded = (0..8)
         .filter(|time| {
-            input.enqueue(
-                app.world_mut(),
-                RawSeatEvent::new(
-                    RawSeatEventKind::PointerMotion {
-                        relative: None,
-                        position: InputPosition::new(f64::from(*time), 20.0),
-                    },
-                    *time,
-                ),
-            )
+            input
+                .enqueue(
+                    app.world_mut(),
+                    RawSeatEvent::new(
+                        RawSeatEventKind::PointerMotion {
+                            relative: None,
+                            position: InputPosition::new(f64::from(*time), 20.0),
+                        },
+                        *time,
+                    ),
+                )
+                .forward
         })
         .count();
 
@@ -344,7 +370,7 @@ fn application_buffer_retains_less_motion_without_changing_forward_decisions() {
         ),
     ];
     assert_eq!(
-        events.map(|event| captured.enqueue(app.world_mut(), event)),
+        events.map(|event| captured.enqueue(app.world_mut(), event).forward),
         [false, false, false, false]
     );
     assert_eq!(captured.len(), 3);

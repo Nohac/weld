@@ -180,12 +180,12 @@ impl HostPolicy for SurfaceOnly {
         self.pending.push(event);
         CompositionDemand::Ordinary
     }
-    fn enqueue_input_event(&mut self, event: RawSeatEvent) -> bool {
+    fn enqueue_input_event(&mut self, event: RawSeatEvent) -> crate::host::InputDisposition {
         if let RawSeatEventKind::PointerMotion { position, .. } = event.event {
             self.position = position;
         }
         self.time = event.time;
-        true
+        crate::host::InputDisposition::forward_and_wake()
     }
     fn advance_main(&mut self, _: u32) -> bool {
         if let Some(work) = &mut self.frame_work {

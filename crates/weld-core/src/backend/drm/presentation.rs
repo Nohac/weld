@@ -118,6 +118,7 @@ struct PhysicalOutputState {
     cursor: CursorState,
     admission: FrameAdmission,
     logical_origin: crate::surface::LogicalPoint,
+    extent: crate::surface::Extent,
     scale: OutputScale,
     available: bool,
 }
@@ -192,6 +193,7 @@ impl PhysicalDesktop {
                 )?,
                 admission: FrameAdmission::Idle,
                 logical_origin: selected.configuration.position(),
+                extent: selected.configuration.extent(),
                 scale: selected.configuration.scale(),
                 available: true,
             });
@@ -277,13 +279,29 @@ impl PhysicalDesktop {
             .map(|output| output.id)
     }
 
-    pub(super) fn set_cursor_position(&mut self, position: InputPosition) {
+    pub(super) fn set_cursor_position(&mut self, position: InputPosition) -> Vec<OutputId> {
+        const CURSOR_OVERLAP_MARGIN: f64 = 256.0;
+        let mut touched = Vec::new();
         for output in &mut self.outputs {
-            output.cursor.set_position(InputPosition::new(
+            let previous = output.cursor.position();
+            let next = InputPosition::new(
                 position.x - f64::from(output.logical_origin.x),
                 position.y - f64::from(output.logical_origin.y),
-            ));
+            );
+            output.cursor.set_position(next);
+            let width = f64::from(output.extent.width) / output.scale.value();
+            let height = f64::from(output.extent.height) / output.scale.value();
+            let near = |point: InputPosition| {
+                point.x >= -CURSOR_OVERLAP_MARGIN
+                    && point.x <= width + CURSOR_OVERLAP_MARGIN
+                    && point.y >= -CURSOR_OVERLAP_MARGIN
+                    && point.y <= height + CURSOR_OVERLAP_MARGIN
+            };
+            if near(previous) || near(next) {
+                touched.push(output.id);
+            }
         }
+        touched
     }
 
     pub(super) fn set_cursor_image(&mut self, image: CursorImage) -> Result<()> {
@@ -324,6 +342,7 @@ impl PhysicalDesktop {
         for (index, configuration, cursor) in prepared {
             let output = &mut self.outputs[index];
             output.logical_origin = configuration.position();
+            output.extent = configuration.extent();
             output.scale = configuration.scale();
             output.cursor = cursor;
         }

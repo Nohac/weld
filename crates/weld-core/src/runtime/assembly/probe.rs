@@ -147,8 +147,11 @@ impl HostPolicy for Policy {
     fn enqueue_client_event(&mut self, _: ClientSurfaceEvent) -> CompositionDemand {
         CompositionDemand::Ordinary
     }
-    fn enqueue_input_event(&mut self, _: crate::input::RawSeatEvent) -> bool {
-        true
+    fn enqueue_input_event(
+        &mut self,
+        _: crate::input::RawSeatEvent,
+    ) -> crate::host::InputDisposition {
+        crate::host::InputDisposition::forward_and_wake()
     }
     fn advance_main(&mut self, _: u32) -> bool {
         false

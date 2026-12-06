@@ -423,6 +423,45 @@ pub enum CompositionDemand {
     Settle,
 }
 
+/// Disposition returned by [`HostPolicy::enqueue_input_event`].
+///
+/// Separates client protocol forwarding from waking the Bevy policy schedule:
+/// interior pointer motion over an already-focused client surface can be
+/// forwarded directly by core without triggering a Bevy update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputDisposition {
+    /// Whether core should forward the raw input event to the focused client.
+    pub forward: bool,
+    /// Whether the host must schedule a Bevy policy update for this event.
+    pub wake_policy: bool,
+}
+
+impl InputDisposition {
+    /// Forward to the focused client and wake policy on the next frame.
+    pub const fn forward_and_wake() -> Self {
+        Self {
+            forward: true,
+            wake_policy: true,
+        }
+    }
+
+    /// Forward directly to the focused client without waking policy.
+    pub const fn forward_only() -> Self {
+        Self {
+            forward: true,
+            wake_policy: false,
+        }
+    }
+
+    /// Consume the event in compositor policy (do not forward to clients).
+    pub const fn consume() -> Self {
+        Self {
+            forward: false,
+            wake_policy: true,
+        }
+    }
+}
+
 /// Application policy, independent of whether the host renders locally.
 pub trait HostPolicy {
     /// Current global pointer location and the mapped window under it after picking.
@@ -452,9 +491,10 @@ pub trait HostPolicy {
     fn prepare_presentation(&mut self) -> bool {
         false
     }
-    /// Buffers an input event for the next application frame and returns
-    /// whether core should also forward it to the focused client immediately.
-    fn enqueue_input_event(&mut self, event: RawSeatEvent) -> bool;
+    /// Buffers an input event for the next application frame and reports
+    /// whether core should forward it to the focused client and whether
+    /// Bevy policy must wake to re-evaluate routing or UI state.
+    fn enqueue_input_event(&mut self, event: RawSeatEvent) -> InputDisposition;
     /// Effective shortcut modifiers withheld from local application keyboards.
     fn suppressed_local_modifiers(&self) -> weld_input::SeatModifiers {
         weld_input::SeatModifiers::default()

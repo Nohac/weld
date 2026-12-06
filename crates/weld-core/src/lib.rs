@@ -25,7 +25,7 @@ pub mod workspace;
 
 pub use host::{
     ApplicationHost, CompositionDemand, CompositionHost, HostBackend, HostBuilder, HostPolicy,
-    PreparedHost, PreparedRuntime, RenderContext,
+    InputDisposition, PreparedHost, PreparedRuntime, RenderContext,
 };
 pub use output::{
     OutputConfiguration, OutputFootprint, OutputFootprintProvenance, OutputHead, OutputId,

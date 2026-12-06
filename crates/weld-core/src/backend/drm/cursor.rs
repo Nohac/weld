@@ -117,6 +117,10 @@ impl CursorState {
         self.rebuild()
     }
 
+    pub(super) const fn position(&self) -> InputPosition {
+        self.position
+    }
+
     pub(super) fn set_position(&mut self, position: InputPosition) {
         self.position = position;
     }

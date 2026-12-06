@@ -50,6 +50,12 @@ impl PresentationSchedule {
         }
     }
 
+    pub(super) fn request_present(&mut self, output_id: OutputId) {
+        if let Some(output) = self.outputs.iter_mut().find(|o| o.id == output_id) {
+            output.present_needed = true;
+        }
+    }
+
     pub(super) fn due_outputs(&self, now: Instant) -> Vec<OutputId> {
         self.outputs
             .iter()

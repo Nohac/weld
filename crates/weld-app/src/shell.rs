@@ -530,6 +530,7 @@ impl AppShell {
         enqueue_application_input_batch(self.app.world_mut(), &mut self.pending_input);
         set_input_update_time(self.app.world_mut(), input_time);
         let redraw = advance_main_app(&mut self.app, &mut self.redraw_requests);
+        self.pending_input.refresh_fast_path(self.app.world());
         redraw
             || self.pending_surfaces.has_pending()
             || self
@@ -574,6 +575,9 @@ impl AppShell {
         }
         self.presentation_prepared = true;
         let changed = crate::surface_impl::prepare_surface_events(self.app.world_mut());
+        if changed {
+            self.pending_input.invalidate_fast_path();
+        }
         self.main_ui_check_needed |= changed;
         changed
             || self.pending_surfaces.has_pending()
@@ -731,6 +735,7 @@ impl AppShell {
 
     pub fn update_output_topology(&mut self, configurations: &[OutputConfiguration]) {
         self.main_ui_check_needed = true;
+        self.pending_input.invalidate_fast_path();
         if let Some(interval) = configurations
             .iter()
             .map(|output| output.presentation_rate().interval())
@@ -1021,7 +1026,7 @@ impl AppShell {
         }
     }
 
-    pub fn enqueue_input_event(&mut self, event: RawSeatEvent) -> bool {
+    pub fn enqueue_input_event(&mut self, event: RawSeatEvent) -> weld_core::InputDisposition {
         self.pending_input.enqueue(self.app.world_mut(), event)
     }
 
@@ -1146,9 +1151,15 @@ fn spawn_compositor_camera(
 
 impl HostPolicy for AppShell {
     fn picked_window(&self) -> Option<(weld_client::InputPosition, crate::surface::SurfaceId)> {
-        crate::input::picked_window(self.app.world())
+        let (position, surface) = crate::input::picked_window(self.app.world())?;
+        let position = self
+            .pending_input
+            .latest_pointer_position()
+            .unwrap_or(position);
+        Some((position, surface))
     }
     fn update_toplevel_drag(&mut self, drag: Option<weld_core::host::ToplevelDrag>) {
+        self.pending_input.invalidate_fast_path();
         if let Some(drag) = drag {
             self.app
                 .world_mut()
@@ -1176,11 +1187,12 @@ impl HostPolicy for AppShell {
         AppShell::enqueue_client_event(self, event)
     }
 
-    fn enqueue_input_event(&mut self, event: RawSeatEvent) -> bool {
+    fn enqueue_input_event(&mut self, event: RawSeatEvent) -> weld_core::InputDisposition {
         AppShell::enqueue_input_event(self, event)
     }
 
     fn restore_input_focus(&mut self) {
+        self.pending_input.invalidate_fast_path();
         crate::layer_shell::restore_input_focus(self.app.world_mut());
     }
 

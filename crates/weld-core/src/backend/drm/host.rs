@@ -264,7 +264,10 @@ pub(super) fn run(
         .data
         .server
         .dispatch_desktop_drag_input(&initial_input);
-    if application.enqueue_input_event(initial_input.clone()) {
+    if application
+        .enqueue_input_event(initial_input.clone())
+        .forward
+    {
         runtime
             .state
             .clients
@@ -414,22 +417,26 @@ impl DrmDriver {
         }
         if let RawSeatEventKind::PointerMotion { position, .. } = &mut event.event {
             *position = self.input.set_pointer_position(*position);
-            self.desktop.set_cursor_position(*position);
-            self.presentation_schedule.request_present_all();
+            let touched = self.desktop.set_cursor_position(*position);
+            for output_id in touched {
+                self.presentation_schedule.request_present(output_id);
+            }
             self.frame_state.request_present();
         }
-        let forward = app.enqueue_input_event(event.clone());
+        let disposition = app.enqueue_input_event(event.clone());
         state
             .data
             .server
             .suppress_local_modifiers(app.suppressed_local_modifiers());
-        if forward {
+        if disposition.forward {
             state
                 .clients
                 .dispatch_unconsumed_input(event.into_runtime());
             state.data.server.apply_pending_client_work();
         }
-        self.input_pending = true;
+        if disposition.wake_policy {
+            self.input_pending = true;
+        }
     }
 }
 
@@ -493,12 +500,12 @@ impl NativeDriver<HostEvent> for DrmDriver {
                         if state.data.server.dispatch_desktop_drag_input(&event) {
                             continue;
                         }
-                        let forward = application.enqueue_input_event(event.clone());
+                        let disposition = application.enqueue_input_event(event.clone());
                         state
                             .data
                             .server
                             .suppress_local_modifiers(application.suppressed_local_modifiers());
-                        if forward {
+                        if disposition.forward {
                             state
                                 .clients
                                 .dispatch_unconsumed_input(event.into_runtime());
@@ -1101,7 +1108,7 @@ impl OutputScaleUpdate<'_> {
         if let Some(event) = self.input.update_output_topology(topology)
             && !self.server.dispatch_lock_input(&event)
             && !self.server.dispatch_desktop_drag_input(&event)
-            && self.application.enqueue_input_event(event.clone())
+            && self.application.enqueue_input_event(event.clone()).forward
         {
             self.clients.dispatch_unconsumed_input(event.into_runtime());
             self.server.apply_pending_client_work();
