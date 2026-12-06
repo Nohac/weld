@@ -18,7 +18,7 @@ use bevy::{
         entity::Entity,
         hierarchy::{ChildOf, Children},
         message::Message,
-        query::{With, Without},
+        query::{QueryState, With, Without},
         resource::Resource,
         schedule::{IntoScheduleConfigs, SystemSet},
         system::{Query, ResMut, SystemParam},
@@ -53,7 +53,7 @@ use weld_core::dmabuf::ImportId;
 
 #[path = "surface/binding.rs"]
 mod binding;
-pub(crate) use binding::publish_surface_bindings;
+pub(crate) use binding::SurfaceBindingPublisher;
 
 #[path = "surface/clip.rs"]
 mod clip;
@@ -708,38 +708,55 @@ pub(crate) fn retire_hidden_dmabuf_replacements(
     retired
 }
 
+#[cfg(test)]
 pub(crate) fn referenced_dmabuf_ids(world: &World) -> HashSet<ImportId> {
+    let mut ids = HashSet::new();
+    collect_referenced_dmabuf_ids(world, &mut ids);
+    ids
+}
+
+pub(crate) fn collect_referenced_dmabuf_ids(world: &World, ids: &mut HashSet<ImportId>) {
+    ids.clear();
     let Some(registry) = world.get_resource::<SurfaceRegistry>() else {
-        return HashSet::new();
+        return;
     };
-    registry
-        .entries
-        .values()
-        .flat_map(|entry| entry.buffers.values())
-        .flat_map(|buffer| {
-            buffer
-                .displayed_dmabuf
-                .iter()
-                .chain(buffer.pending_dmabuf.iter())
-                .map(|image| image.import)
-        })
-        .chain(
-            registry
-                .pending_snapshots
-                .values()
-                .flat_map(|snapshot| snapshot.buffers.iter())
-                .filter_map(|buffer| match &buffer.content {
-                    SurfaceBufferContent::RenderImage(image) => Some(image.import),
-                    SurfaceBufferContent::Retained
-                    | SurfaceBufferContent::Pixels(_)
-                    | SurfaceBufferContent::UploadedImage(_) => None,
-                }),
-        )
-        .collect()
+    ids.extend(
+        registry
+            .entries
+            .values()
+            .flat_map(|entry| entry.buffers.values())
+            .flat_map(|buffer| {
+                buffer
+                    .displayed_dmabuf
+                    .iter()
+                    .chain(buffer.pending_dmabuf.iter())
+                    .map(|image| image.import)
+            })
+            .chain(
+                registry
+                    .pending_snapshots
+                    .values()
+                    .flat_map(|snapshot| snapshot.buffers.iter())
+                    .filter_map(|buffer| match &buffer.content {
+                        SurfaceBufferContent::RenderImage(image) => Some(image.import),
+                        SurfaceBufferContent::Retained
+                        | SurfaceBufferContent::Pixels(_)
+                        | SurfaceBufferContent::UploadedImage(_) => None,
+                    }),
+            ),
+    );
 }
 
 pub(crate) fn promote_dmabuf_sources(world: &mut World, promoted: &[ImportId]) {
-    let promoted = promoted.iter().copied().collect::<HashSet<_>>();
+    if promoted.is_empty() {
+        return;
+    }
+    let promoted_set =
+        (promoted.len() > 8).then(|| promoted.iter().copied().collect::<HashSet<_>>());
+    let is_promoted = |import: ImportId| match &promoted_set {
+        Some(set) => set.contains(&import),
+        None => promoted.contains(&import),
+    };
     let Some(mut registry) = world.get_resource_mut::<SurfaceRegistry>() else {
         return;
     };
@@ -751,7 +768,7 @@ pub(crate) fn promote_dmabuf_sources(world: &mut World, promoted: &[ImportId]) {
         if buffer
             .pending_dmabuf
             .as_ref()
-            .is_some_and(|image| promoted.contains(&image.import))
+            .is_some_and(|image| is_promoted(image.import))
         {
             buffer.displayed_dmabuf = buffer.pending_dmabuf.take();
             buffer.displayed_pixel_size = Some(buffer.pixel_size);
@@ -768,7 +785,7 @@ pub(crate) fn promote_dmabuf_sources(world: &mut World, promoted: &[ImportId]) {
             | SurfaceBufferContent::UploadedImage(_) => None,
         })
     {
-        if promoted.contains(&image.import) {
+        if is_promoted(image.import) {
             image.promoted = true;
         }
     }
@@ -809,64 +826,105 @@ pub(crate) fn reject_dmabuf_sources(world: &mut World, rejected: &HashSet<Import
     }
 }
 
-pub(crate) fn sampled_commits(
-    app: &mut App,
-    camera: Entity,
-) -> Vec<weld_core::host::SurfacePresentation> {
-    let materials = binding::sampled_materials(app);
-    let world = app.world_mut();
-    let mut nodes = world.query::<(
-        &MaterialNode<SurfaceUiMaterial>,
-        &ComputedNode,
-        &ComputedUiTargetCamera,
-        &InheritedVisibility,
-        Option<&CalculatedClip>,
-    )>();
-    let Some(registry) = world.get_resource::<SurfaceRegistry>() else {
-        return Vec::new();
-    };
-    let Some(selectors) = world.get_resource::<MaterialSelectorRegistry>() else {
-        return Vec::new();
-    };
-    let mut sampled = Vec::new();
-    for (material, node, target, visible, clip) in nodes.iter(world) {
-        if target.get() != Some(camera)
-            || !visible.get()
-            || node.is_empty()
-            || matches!(clip, Some(CalculatedClip::FullyClipped))
-        {
-            continue;
-        }
-        if !materials.contains(&material.0.id()) {
-            continue;
-        }
-        let Some(surface) = selectors.0.get(&material.0.id()) else {
-            continue;
-        };
-        let Some(entry) = registry.entries.get(&surface.surface) else {
-            continue;
-        };
-        let Some(revision) = entry.revision else {
-            continue;
-        };
-        if !entry.frame_ready
-            || entry
-                .buffers
-                .get(&surface.layer)
-                .is_none_or(|buffer| buffer.pending_dmabuf.is_some())
-        {
-            continue;
-        }
-        let commit = weld_core::host::SurfacePresentation {
-            surface: surface.surface,
-            revision,
-            layer: surface.layer,
-        };
-        if !sampled.contains(&commit) {
-            sampled.push(commit);
+type SampledCommitNodeQuery = (
+    &'static MaterialNode<SurfaceUiMaterial>,
+    &'static ComputedNode,
+    &'static ComputedUiTargetCamera,
+    &'static InheritedVisibility,
+    Option<&'static CalculatedClip>,
+);
+
+/// Cached reader that collects sampled surface commits across all output frames
+/// in a single main-world pass without per-frame query or set allocations.
+pub(crate) struct SampledCommitsReader {
+    nodes: QueryState<SampledCommitNodeQuery>,
+    materials: HashSet<AssetId<SurfaceUiMaterial>>,
+    seen: HashSet<(
+        usize,
+        SurfaceId,
+        weld_client::ClientCommitRevision,
+        SurfaceLayerId,
+    )>,
+}
+
+impl SampledCommitsReader {
+    pub(crate) fn new(world: &mut World) -> Self {
+        Self {
+            nodes: world.query::<SampledCommitNodeQuery>(),
+            materials: HashSet::new(),
+            seen: HashSet::new(),
         }
     }
-    sampled
+
+    pub(crate) fn collect_for_cameras(
+        &mut self,
+        app: &mut App,
+        cameras: &[Option<Entity>],
+        frames: &mut [weld_core::host::CompositionOutputFrame],
+    ) {
+        binding::collect_sampled_materials(app, &mut self.materials);
+        if self.materials.is_empty() {
+            return;
+        }
+        let world = app.world_mut();
+        self.nodes.update_archetypes(world);
+        let Some(registry) = world.get_resource::<SurfaceRegistry>() else {
+            return;
+        };
+        let Some(selectors) = world.get_resource::<MaterialSelectorRegistry>() else {
+            return;
+        };
+        self.seen.clear();
+        for (material, node, target, visible, clip) in self.nodes.iter_manual(world) {
+            if !visible.get()
+                || node.is_empty()
+                || matches!(clip, Some(CalculatedClip::FullyClipped))
+            {
+                continue;
+            }
+            let Some(camera) = target.get() else {
+                continue;
+            };
+            let Some(frame_index) = cameras
+                .iter()
+                .position(|candidate| *candidate == Some(camera))
+            else {
+                continue;
+            };
+            if !self.materials.contains(&material.0.id()) {
+                continue;
+            }
+            let Some(surface) = selectors.0.get(&material.0.id()) else {
+                continue;
+            };
+            let Some(entry) = registry.entries.get(&surface.surface) else {
+                continue;
+            };
+            let Some(revision) = entry.revision else {
+                continue;
+            };
+            if !entry.frame_ready
+                || entry
+                    .buffers
+                    .get(&surface.layer)
+                    .is_none_or(|buffer| buffer.pending_dmabuf.is_some())
+            {
+                continue;
+            }
+            let commit = weld_core::host::SurfacePresentation {
+                surface: surface.surface,
+                revision,
+                layer: surface.layer,
+            };
+            if self
+                .seen
+                .insert((frame_index, commit.surface, commit.revision, commit.layer))
+                && let Some(frame) = frames.get_mut(frame_index)
+            {
+                frame.surfaces.push(commit);
+            }
+        }
+    }
 }
 
 fn apply_host_surface_events(world: &mut World) {
@@ -1193,11 +1251,6 @@ fn apply_surface_tree_snapshot(
         .get_resource_mut::<SurfaceCommitRevisions>()
         .is_some_and(|mut revisions| revisions.record_commit(surface));
 
-    let retained = snapshot
-        .buffers
-        .iter()
-        .map(|buffer| buffer.layer)
-        .collect::<HashSet<_>>();
     let Some(entry) = registry.entries.get_mut(&surface) else {
         return true;
     };
@@ -1213,12 +1266,30 @@ fn apply_surface_tree_snapshot(
         }
         SurfaceBufferContent::Retained | SurfaceBufferContent::UploadedImage(_) => false,
     });
-    let removed = entry
-        .buffers
-        .keys()
-        .copied()
-        .filter(|layer| !retained.contains(layer))
-        .collect::<Vec<_>>();
+    let retained_set = (snapshot.buffers.len() > 8).then(|| {
+        snapshot
+            .buffers
+            .iter()
+            .map(|buffer| buffer.layer)
+            .collect::<HashSet<_>>()
+    });
+    let has_removed = entry.buffers.keys().any(|layer| match &retained_set {
+        Some(set) => !set.contains(layer),
+        None => !snapshot.buffers.iter().any(|buffer| buffer.layer == *layer),
+    });
+    let removed = if has_removed {
+        entry
+            .buffers
+            .keys()
+            .copied()
+            .filter(|layer| match &retained_set {
+                Some(set) => !set.contains(layer),
+                None => !snapshot.buffers.iter().any(|buffer| buffer.layer == *layer),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     if let Some(mut images) = world.get_resource_mut::<Assets<Image>>() {
         policy_changed |= !removed.is_empty();
         for layer in removed {
@@ -1355,7 +1426,7 @@ fn apply_surface_tree_snapshot(
         return true;
     }
 
-    let content = snapshot
+    let valid_root = snapshot
         .client_mapped
         .then_some(())
         .and(snapshot.root.zip(snapshot.window_geometry))
@@ -1367,39 +1438,7 @@ fn apply_surface_tree_snapshot(
                     root_asset.pixel_size.0,
                     root_asset.pixel_size.1,
                 ))
-            .then(|| {
-                let overlays = snapshot
-                    .overlays
-                    .iter()
-                    .filter_map(|placement| {
-                        let asset = entry.buffers.get(&placement.layer)?;
-                        validate_view(placement.view, asset.pixel_size.0, asset.pixel_size.1).then(
-                            || SurfaceLayerContent {
-                                layer: placement.layer,
-                                image: asset.image.clone(),
-                                view: placement.view,
-                                position: placement.position,
-                                pixel_size: asset.pixel_size,
-                            },
-                        )
-                    })
-                    .collect();
-                (
-                    SurfaceContent {
-                        root: SurfaceLayerContent {
-                            layer: root.layer,
-                            image: root_asset.image.clone(),
-                            view: root.view,
-                            position: Vec2::ZERO,
-                            pixel_size: root_asset.pixel_size,
-                        },
-                        window_geometry,
-                        overlays,
-                        inputs: snapshot.inputs,
-                    },
-                    root_asset.opaque,
-                )
-            })
+            .then_some((root, window_geometry, root_asset))
         });
 
     let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
@@ -1410,29 +1449,70 @@ fn apply_surface_tree_snapshot(
         );
         return true;
     };
-    if let Some((content, opaque)) = content {
+    if let Some((root, window_geometry, root_asset)) = valid_root {
         let logical_size = Vec2::new(
-            content.window_geometry.view.logical_width,
-            content.window_geometry.view.logical_height,
+            window_geometry.view.logical_width,
+            window_geometry.view.logical_height,
         );
-        let visual_offset = -content.window_geometry.origin;
-        let visual_size = Vec2::new(
-            content.root.view.logical_width,
-            content.root.view.logical_height,
-        );
+        let visual_offset = -window_geometry.origin;
+        let visual_size = Vec2::new(root.view.logical_width, root.view.logical_height);
         let mapped = MappedSurface {
             alpha_mode: snapshot.alpha_mode,
             logical_size,
             visual_offset,
             visual_size,
-            opaque,
+            opaque: root_asset.opaque,
         };
-        let content_changed = entity_mut.get::<SurfaceContent>() != Some(&content);
+        let unchanged_single_layer = snapshot.overlays.is_empty()
+            && entity_mut.get::<SurfaceContent>().is_some_and(|existing| {
+                existing.overlays.is_empty()
+                    && existing.root.layer == root.layer
+                    && existing.root.image.id() == root_asset.image.id()
+                    && existing.root.view == root.view
+                    && existing.root.position == Vec2::ZERO
+                    && existing.root.pixel_size == root_asset.pixel_size
+                    && existing.window_geometry == window_geometry
+                    && existing.inputs == snapshot.inputs
+            });
+        let content_changed = if unchanged_single_layer {
+            false
+        } else {
+            let overlays = snapshot
+                .overlays
+                .iter()
+                .filter_map(|placement| {
+                    let asset = entry.buffers.get(&placement.layer)?;
+                    validate_view(placement.view, asset.pixel_size.0, asset.pixel_size.1).then(
+                        || SurfaceLayerContent {
+                            layer: placement.layer,
+                            image: asset.image.clone(),
+                            view: placement.view,
+                            position: placement.position,
+                            pixel_size: asset.pixel_size,
+                        },
+                    )
+                })
+                .collect();
+            let content = SurfaceContent {
+                root: SurfaceLayerContent {
+                    layer: root.layer,
+                    image: root_asset.image.clone(),
+                    view: root.view,
+                    position: Vec2::ZERO,
+                    pixel_size: root_asset.pixel_size,
+                },
+                window_geometry,
+                overlays,
+                inputs: snapshot.inputs,
+            };
+            let changed = entity_mut.get::<SurfaceContent>() != Some(&content);
+            if changed {
+                entity_mut.insert(content);
+            }
+            changed
+        };
         let mapping_changed = entity_mut.get::<MappedSurface>() != Some(&mapped);
         policy_changed |= content_changed || mapping_changed;
-        if content_changed {
-            entity_mut.insert(content);
-        }
         if mapping_changed {
             entity_mut.insert(mapped);
         }
@@ -1792,9 +1872,16 @@ fn overlay_node(layer: &SurfaceLayerContent, coordinate_origin: Vec2) -> Node {
 }
 
 fn validate_snapshot(snapshot: &SurfaceTreeSnapshot) -> bool {
-    let mut layers = HashSet::new();
-    let valid_buffers = snapshot.buffers.iter().all(|buffer| {
-        layers.insert(buffer.layer)
+    let mut large_layers =
+        (snapshot.buffers.len() > 8).then(|| HashSet::with_capacity(snapshot.buffers.len()));
+    let valid_buffers = snapshot.buffers.iter().enumerate().all(|(index, buffer)| {
+        let unique = match &mut large_layers {
+            Some(layers) => layers.insert(buffer.layer),
+            None => !snapshot.buffers[..index]
+                .iter()
+                .any(|previous| previous.layer == buffer.layer),
+        };
+        unique
             && buffer.width > 0
             && buffer.height > 0
             && match &buffer.content {
@@ -1819,7 +1906,14 @@ fn validate_snapshot(snapshot: &SurfaceTreeSnapshot) -> bool {
     valid_buffers
         && valid_geometry
         && snapshot.inputs.iter().all(|input| {
-            layers.contains(&input.layer)
+            let has_layer = match &large_layers {
+                Some(layers) => layers.contains(&input.layer),
+                None => snapshot
+                    .buffers
+                    .iter()
+                    .any(|buffer| buffer.layer == input.layer),
+            };
+            has_layer
                 && input.position.is_finite()
                 && input.regions.iter().all(|region| {
                     region.position.is_finite()

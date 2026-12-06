@@ -12,7 +12,7 @@ use bevy::{
         component::{Component, Components},
         entity::Entity,
         message::{MessageCursor, Messages},
-        query::{Or, With, Without},
+        query::{Changed, Or, QueryState, With, Without},
         resource::{IsResource, Resource},
         schedule::{
             IntoScheduleConfigs, Schedule, ScheduleCleanupPolicy, ScheduleLabel,
@@ -296,15 +296,32 @@ type ContinuousRender = Or<(
     With<Sprite>,
 )>;
 
-pub(crate) fn requires_main_update(world: &mut World) -> bool {
-    if !world.resource::<RetainedUiSettings>().enabled {
-        return true;
+/// Cached main-world queries used across host frames by [`crate::AppShell`].
+pub(crate) struct RetainedUiReaders {
+    continuous: QueryState<(), ContinuousRender>,
+    pending_text: QueryState<&'static ComputedTextBlock, Changed<ComputedTextBlock>>,
+}
+
+impl RetainedUiReaders {
+    pub(crate) fn new(world: &mut World) -> Self {
+        Self {
+            continuous: world.query_filtered::<(), ContinuousRender>(),
+            pending_text: world.query_filtered::<&ComputedTextBlock, Changed<ComputedTextBlock>>(),
+        }
     }
-    world
-        .query_filtered::<(), ContinuousRender>()
-        .iter(world)
-        .next()
-        .is_some()
+
+    pub(crate) fn requires_main_update(&mut self, world: &mut World) -> bool {
+        if !world.resource::<RetainedUiSettings>().enabled {
+            return true;
+        }
+        self.continuous.iter(world).next().is_some()
+    }
+
+    pub(crate) fn has_pending_text_layout(&mut self, world: &mut World) -> bool {
+        self.pending_text
+            .iter(world)
+            .any(|block| block.needs_rerender(false, false))
+    }
 }
 
 fn detect_components(
@@ -372,11 +389,9 @@ fn retain_entities(mut commands: Commands, entities: Query<Entity, With<Temporar
     }
 }
 
+#[cfg(test)]
 pub(crate) fn has_pending_text_layout(world: &mut World) -> bool {
-    world
-        .query_filtered::<&ComputedTextBlock, bevy::ecs::query::Changed<ComputedTextBlock>>()
-        .iter(world)
-        .any(|block| block.needs_rerender(false, false))
+    RetainedUiReaders::new(world).has_pending_text_layout(world)
 }
 
 pub(crate) fn needs_settlement(app: &App) -> bool {
@@ -426,9 +441,18 @@ fn reset_renderer(world: &mut World) {
     });
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn render(app: &mut App) -> Result<()> {
-    app.world_mut().run_schedule(CheckUiChanges);
-    let changes = std::mem::take(&mut *app.world_mut().resource_mut::<SceneChanges>());
+    render_with_main_check(app, true)
+}
+
+pub(crate) fn render_with_main_check(app: &mut App, check_main_world: bool) -> Result<()> {
+    let changes = if check_main_world {
+        app.world_mut().run_schedule(CheckUiChanges);
+        std::mem::take(&mut *app.world_mut().resource_mut::<SceneChanges>())
+    } else {
+        SceneChanges::default()
+    };
     let enabled = app.world().resource::<RetainedUiSettings>().enabled;
     let render_app = app
         .get_sub_app_mut(RenderApp)
@@ -471,7 +495,9 @@ pub(crate) fn render(app: &mut App) -> Result<()> {
     } else {
         stats.reused_frames = stats.reused_frames.saturating_add(1);
     }
-    app.world_mut().clear_trackers();
+    if check_main_world {
+        app.world_mut().clear_trackers();
+    }
     Ok(())
 }
 
@@ -698,5 +724,19 @@ mod tests {
             check(&mut app),
             "ordinary UI image asset additions must still invalidate retained UI"
         );
+    }
+
+    #[test]
+    fn cached_continuous_render_reader_tracks_dynamic_entities() {
+        let mut world = World::new();
+        world.init_resource::<RetainedUiSettings>();
+        let mut readers = RetainedUiReaders::new(&mut world);
+        assert!(!readers.requires_main_update(&mut world));
+
+        let entity = world.spawn(ContinuousUiPreparation).id();
+        assert!(readers.requires_main_update(&mut world));
+
+        world.despawn(entity);
+        assert!(!readers.requires_main_update(&mut world));
     }
 }

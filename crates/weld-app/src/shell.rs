@@ -60,12 +60,13 @@ use crate::output::{
     OutputGeometry, OutputId, OutputInfo, OutputPlacement, OutputPosition, OutputPreferencesReader,
     PrimaryOutput, RendersOutput, WeldOutput,
 };
+use crate::retained_ui::RetainedUiReaders;
 use crate::shm::ShmImages;
 use crate::surface::{
-    HostSurfaceEvent, HostSurfaceEventKind, SurfaceAction, SurfaceBufferContent,
-    SurfaceBufferUpdate, SurfaceContentView, SurfaceInputPlacement, SurfaceInputRect,
-    SurfaceLayerPlacement, SurfaceTreeSnapshot, SurfaceWindowGeometry, enqueue_surface_event,
-    has_surface_frame, publish_surface_bindings, take_surface_actions,
+    HostSurfaceEvent, HostSurfaceEventKind, SampledCommitsReader, SurfaceAction,
+    SurfaceBindingPublisher, SurfaceBufferContent, SurfaceBufferUpdate, SurfaceContentView,
+    SurfaceInputPlacement, SurfaceInputRect, SurfaceLayerPlacement, SurfaceTreeSnapshot,
+    SurfaceWindowGeometry, enqueue_surface_event, has_surface_frame, take_surface_actions,
 };
 use crate::workspace::{
     DesktopWorkspace, DesktopWorkspaceActivation, DesktopWorkspaceId, DesktopWorkspaces,
@@ -103,6 +104,11 @@ pub struct AppShell {
     keyboard_settings: KeyboardSettingsReader,
     pointer_device_settings: PointerDeviceSettingsReader,
     output_preferences: OutputPreferencesReader,
+    retained_ui_readers: RetainedUiReaders,
+    surface_bindings: SurfaceBindingPublisher,
+    sampled_commits: SampledCommitsReader,
+    frame_cameras: Vec<Option<Entity>>,
+    empty_images: HashSet<bevy::asset::AssetId<bevy::image::Image>>,
     device: wgpu::Device,
     outputs: HashMap<OutputId, AppOutput>,
     redraw_requests: RedrawRequests,
@@ -113,6 +119,7 @@ pub struct AppShell {
     // A native frame selects jitter-buffered content once, even when ingress
     // escalates that frame to a full application update.
     presentation_prepared: bool,
+    main_ui_check_needed: bool,
     render_assets_pending: bool,
     render_settlement_pending: bool,
     last_presentation_report: Option<Instant>,
@@ -475,6 +482,8 @@ impl AppShell {
         let keyboard_settings = KeyboardSettingsReader::new(app.world_mut());
         let pointer_device_settings = PointerDeviceSettingsReader::new(app.world_mut());
         let output_preferences = OutputPreferencesReader::new(app.world_mut());
+        let retained_ui_readers = RetainedUiReaders::new(app.world_mut());
+        let sampled_commits = SampledCommitsReader::new(app.world_mut());
 
         Ok(Self {
             app,
@@ -483,6 +492,11 @@ impl AppShell {
             keyboard_settings,
             pointer_device_settings,
             output_preferences,
+            retained_ui_readers,
+            surface_bindings: SurfaceBindingPublisher::default(),
+            sampled_commits,
+            frame_cameras: Vec::new(),
+            empty_images: HashSet::new(),
             shm_images,
             device: context.device,
             outputs,
@@ -491,6 +505,7 @@ impl AppShell {
             pending_surfaces,
             local_presentation: LocalPresentationState::default(),
             presentation_prepared: false,
+            main_ui_check_needed: true,
             render_assets_pending: false,
             render_settlement_pending: false,
             last_presentation_report: None,
@@ -510,13 +525,16 @@ impl AppShell {
             self.prepare_presentation();
         }
         self.presentation_prepared = false;
+        self.main_ui_check_needed = true;
         self.render_assets_pending = false;
         enqueue_application_input_batch(self.app.world_mut(), &mut self.pending_input);
         set_input_update_time(self.app.world_mut(), input_time);
         let redraw = advance_main_app(&mut self.app, &mut self.redraw_requests);
         redraw
             || self.pending_surfaces.has_pending()
-            || crate::retained_ui::has_pending_text_layout(self.app.world_mut())
+            || self
+                .retained_ui_readers
+                .has_pending_text_layout(self.app.world_mut())
     }
 
     fn prepare_presentation(&mut self) -> bool {
@@ -556,12 +574,16 @@ impl AppShell {
         }
         self.presentation_prepared = true;
         let changed = crate::surface_impl::prepare_surface_events(self.app.world_mut());
+        self.main_ui_check_needed |= changed;
         changed
             || self.pending_surfaces.has_pending()
-            || crate::retained_ui::requires_main_update(self.app.world_mut())
+            || self
+                .retained_ui_readers
+                .requires_main_update(self.app.world_mut())
     }
 
     pub fn service_remote_debug(&mut self) {
+        self.main_ui_check_needed = true;
         let _ = self.app.world_mut().try_run_schedule(RemoteLast);
     }
 
@@ -604,6 +626,7 @@ impl AppShell {
                 .any(|request| request.output == output.configuration.id());
             if camera.is_active != active {
                 camera.is_active = active;
+                self.main_ui_check_needed = true;
             }
         }
         for (index, request) in requests.iter().enumerate() {
@@ -659,9 +682,12 @@ impl AppShell {
         let installed_images = self
             .dmabuf_importer
             .as_ref()
-            .map(DmabufImporter::installed_image_ids)
-            .unwrap_or_default();
-        self.render_assets_pending |= publish_surface_bindings(&mut self.app, installed_images);
+            .map_or(&self.empty_images, DmabufImporter::installed_image_ids);
+        let bindings_changed = self
+            .surface_bindings
+            .publish(&mut self.app, installed_images);
+        self.render_assets_pending |= bindings_changed;
+        self.main_ui_check_needed |= bindings_changed;
         {
             let _bevy_render_span =
                 tracing::trace_span!(target: crate::PROFILE_TARGET, "bevy_render_composition")
@@ -675,7 +701,8 @@ impl AppShell {
             #[cfg(not(feature = "test-support"))]
             let replaced = false;
             if !replaced {
-                crate::retained_ui::render(&mut self.app)?;
+                let check_main_world = std::mem::take(&mut self.main_ui_check_needed);
+                crate::retained_ui::render_with_main_check(&mut self.app, check_main_world)?;
                 self.render_settlement_pending = crate::retained_ui::needs_settlement(&self.app);
             }
         }
@@ -687,11 +714,14 @@ impl AppShell {
                 importer.finish_render(&mut self.app)?;
             }
         }
-        for frame in frames {
-            if let Some(output) = self.outputs.get(&frame.output) {
-                frame.surfaces = crate::surface_impl::sampled_commits(&mut self.app, output.camera);
-            }
-        }
+        self.frame_cameras.clear();
+        self.frame_cameras.extend(
+            frames
+                .iter()
+                .map(|frame| self.outputs.get(&frame.output).map(|output| output.camera)),
+        );
+        self.sampled_commits
+            .collect_for_cameras(&mut self.app, &self.frame_cameras, frames);
         Ok(())
     }
 
@@ -700,6 +730,7 @@ impl AppShell {
     }
 
     pub fn update_output_topology(&mut self, configurations: &[OutputConfiguration]) {
+        self.main_ui_check_needed = true;
         if let Some(interval) = configurations
             .iter()
             .map(|output| output.presentation_rate().interval())
@@ -1040,6 +1071,7 @@ impl AppShell {
     }
 
     pub fn complete_capture(&mut self, request_id: u64, result: Result<(), String>) {
+        self.main_ui_check_needed = true;
         complete_capture(self.app.world_mut(), request_id, result);
     }
 
@@ -1196,19 +1228,16 @@ impl HostPolicy for AppShell {
         output: weld_core::OutputId,
         area: weld_core::geometry::LogicalRect,
     ) {
+        let Some(entity) = self.outputs.get(&output).map(|output| output.entity) else {
+            return;
+        };
         let world = self.app.world_mut();
-        let entity = world
-            .query::<(Entity, &crate::output::WeldOutput)>()
-            .iter(world)
-            .find_map(|(entity, candidate)| (candidate.id == output).then_some(entity));
-        if let Some(entity) = entity {
-            let value = crate::output::OutputWorkArea {
-                position: Vec2::new(area.min_x() as f32, area.min_y() as f32),
-                size: Vec2::new(area.width() as f32, area.height() as f32),
-            };
-            if world.get::<crate::output::OutputWorkArea>(entity) != Some(&value) {
-                world.entity_mut(entity).insert(value);
-            }
+        let value = crate::output::OutputWorkArea {
+            position: Vec2::new(area.min_x() as f32, area.min_y() as f32),
+            size: Vec2::new(area.width() as f32, area.height() as f32),
+        };
+        if world.get::<crate::output::OutputWorkArea>(entity) != Some(&value) {
+            world.entity_mut(entity).insert(value);
         }
     }
 

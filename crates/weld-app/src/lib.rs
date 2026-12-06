@@ -57,8 +57,8 @@ pub mod surface {
     };
 
     pub(crate) use crate::surface_impl::{
-        has_surface_frame, promote_dmabuf_sources, publish_surface_bindings, referenced_dmabuf_ids,
-        reject_dmabuf_sources,
+        SampledCommitsReader, SurfaceBindingPublisher, collect_referenced_dmabuf_ids,
+        has_surface_frame, promote_dmabuf_sources, reject_dmabuf_sources,
     };
 }
 

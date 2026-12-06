@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use bevy::{
     app::App,
-    asset::{Assets, Handle, RenderAssetUsages},
+    asset::{AssetId, Assets, Handle, RenderAssetUsages},
     ecs::change_detection::{DetectChanges, Mut},
     image::Image,
     render::{
@@ -23,14 +23,16 @@ use weld_core::{
 };
 
 use crate::surface::{
-    SurfaceImageEncoding, SurfaceRenderImage, promote_dmabuf_sources, referenced_dmabuf_ids,
-    reject_dmabuf_sources,
+    SurfaceImageEncoding, SurfaceRenderImage, collect_referenced_dmabuf_ids,
+    promote_dmabuf_sources, reject_dmabuf_sources,
 };
 
 pub(crate) struct DmabufImporter {
     manager: DmabufManager,
     handles: HashMap<ImportId, Handle<Image>>,
     installed: HashSet<ImportId>,
+    installed_images: HashSet<AssetId<Image>>,
+    referenced_scratch: HashSet<ImportId>,
 }
 
 impl DmabufImporter {
@@ -43,6 +45,8 @@ impl DmabufImporter {
             manager,
             handles: HashMap::new(),
             installed: HashSet::new(),
+            installed_images: HashSet::new(),
+            referenced_scratch: HashSet::new(),
         }))
     }
 
@@ -87,21 +91,24 @@ impl DmabufImporter {
     }
 
     pub(crate) fn prepare_render(&mut self, app: &mut App) -> Result<()> {
-        let referenced = referenced_dmabuf_ids(app.world());
+        collect_referenced_dmabuf_ids(app.world(), &mut self.referenced_scratch);
         let Self {
             manager,
             handles,
             installed,
+            installed_images,
+            referenced_scratch,
         } = self;
         let mut registry = BevyImageRegistry {
             app,
             handles,
             installed,
+            installed_images,
         };
-        match manager.prepare_render(&referenced, &mut registry) {
+        match manager.prepare_render(referenced_scratch, &mut registry) {
             Ok(promoted) => promote_dmabuf_sources(registry.app.world_mut(), &promoted),
             Err(error) => {
-                reject_dmabuf_sources(registry.app.world_mut(), &referenced);
+                reject_dmabuf_sources(registry.app.world_mut(), referenced_scratch);
                 warn!(%error, "kept previous client buffers after DMA-BUF promotion failed");
             }
         }
@@ -113,20 +120,20 @@ impl DmabufImporter {
             manager,
             handles,
             installed,
+            installed_images,
+            ..
         } = self;
         let mut registry = BevyImageRegistry {
             app,
             handles,
             installed,
+            installed_images,
         };
         manager.finish_render(&mut registry)
     }
 
-    pub(crate) fn installed_image_ids(&self) -> HashSet<bevy::asset::AssetId<Image>> {
-        self.installed
-            .iter()
-            .filter_map(|id| self.handles.get(id).map(|handle| handle.id()))
-            .collect()
+    pub(crate) fn installed_image_ids(&self) -> &HashSet<AssetId<Image>> {
+        &self.installed_images
     }
 
     pub(crate) fn retain_surface_layers(
@@ -154,6 +161,7 @@ struct BevyImageRegistry<'a> {
     app: &'a mut App,
     handles: &'a mut HashMap<ImportId, Handle<Image>>,
     installed: &'a mut HashSet<ImportId>,
+    installed_images: &'a mut HashSet<AssetId<Image>>,
 }
 
 impl ImportedImageRegistry for BevyImageRegistry<'_> {
@@ -216,6 +224,7 @@ impl ImportedImageRegistry for BevyImageRegistry<'_> {
                             },
                         );
                         self.installed.insert(image.id);
+                        self.installed_images.insert(handle.id());
                     }
                     Ok(())
                 },
@@ -236,6 +245,9 @@ impl ImportedImageRegistry for BevyImageRegistry<'_> {
             .iter()
             .filter_map(|id| self.handles.remove(id))
             .collect::<Vec<_>>();
+        for handle in &handles {
+            self.installed_images.remove(&handle.id());
+        }
         let before = self
             .app
             .get_sub_app(RenderApp)

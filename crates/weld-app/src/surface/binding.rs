@@ -59,11 +59,14 @@ struct SurfaceBindingCache {
     parameters: HashMap<AssetId<SurfaceUiMaterial>, UniformBuffer<SurfaceMaterialParameters>>,
 }
 
-/// Materials whose clipped draw batches and current image bindings were ready.
-pub(super) fn sampled_materials(app: &App) -> HashSet<AssetId<SurfaceUiMaterial>> {
-    let mut sampled = HashSet::new();
+/// Collects materials whose clipped draw batches and current image bindings were ready.
+pub(super) fn collect_sampled_materials(
+    app: &App,
+    sampled: &mut HashSet<AssetId<SurfaceUiMaterial>>,
+) {
+    sampled.clear();
     let Some(render) = app.get_sub_app(bevy::render::RenderApp) else {
-        return sampled;
+        return;
     };
     let world = render.world();
     let (Some(phases), Some(pipelines), Some(published), Some(bindings)) = (
@@ -72,7 +75,7 @@ pub(super) fn sampled_materials(app: &App) -> HashSet<AssetId<SurfaceUiMaterial>
         world.get_resource::<PublishedSurfaceBindings>(),
         world.get_resource::<SurfaceBindingCache>(),
     ) else {
-        return sampled;
+        return;
     };
     for phase in phases.values() {
         for item in phase.items.values() {
@@ -98,7 +101,6 @@ pub(super) fn sampled_materials(app: &App) -> HashSet<AssetId<SurfaceUiMaterial>
             }
         }
     }
-    sampled
 }
 
 pub(super) fn configure_render_app(render_app: &mut SubApp) {
@@ -113,115 +115,139 @@ pub(super) fn configure_render_app(render_app: &mut SubApp) {
         );
 }
 
-pub(crate) fn publish_surface_bindings(
-    app: &mut App,
-    valid_images: HashSet<AssetId<Image>>,
-) -> bool {
-    let mut assets_changed = false;
-    // Native imports and uploaded SHM textures retain their GPU identity. Image
-    // assets supplied as CPU pixels can replace that identity during extraction,
-    // so only their latest generation can remain cached.
-    let mut image_generations = valid_images
-        .into_iter()
-        .map(|image| (image, 0))
-        .collect::<HashMap<_, _>>();
-    let selectors = app
-        .world()
-        .get_resource::<MaterialSelectorRegistry>()
-        .map(|registry| registry.0.clone())
-        .unwrap_or_default();
-    let mut resolved = Vec::with_capacity(selectors.len());
-    for (material_id, selector) in selectors {
-        let Some(buffer) = app
-            .world()
-            .get_resource::<SurfaceRegistry>()
-            .and_then(|registry| registry.entries.get(&selector.surface))
-            .and_then(|entry| entry.buffers.get(&selector.layer))
-        else {
-            continue;
-        };
-        let Some(material) = app
-            .world()
-            .get_resource::<Assets<SurfaceUiMaterial>>()
-            .and_then(|materials| materials.get(material_id))
-            .cloned()
-        else {
-            continue;
-        };
-        let (image, generation, encoding, y_inverted) = if let Some(displayed) =
-            &buffer.displayed_dmabuf
-            && image_generations.contains_key(&displayed.image.id())
-        {
-            (
-                displayed.image.id(),
-                0,
-                displayed.encoding,
-                displayed.y_inverted,
-            )
-        } else if buffer.encoding != SurfaceImageEncoding::Unbound {
-            (buffer.image.id(), buffer.generation, buffer.encoding, false)
-        } else {
-            (
-                buffer.image.id(),
-                buffer.generation,
-                SurfaceImageEncoding::Unbound,
-                false,
-            )
-        };
-        image_generations.insert(buffer.image.id(), buffer.generation);
-        resolved.push((
-            material_id,
-            selector,
-            material,
-            image,
-            generation,
-            encoding,
-            y_inverted,
-        ));
-    }
+/// Reusable host-side publisher for [`PublishedSurfaceBindings`], avoiding
+/// per-frame map allocations and material clones on steady-state frames.
+#[derive(Default)]
+pub(crate) struct SurfaceBindingPublisher {
+    published: PublishedSurfaceBindings,
+    material_updates: Vec<(AssetId<SurfaceUiMaterial>, SurfaceMaterialParameters)>,
+    selector_updates: Vec<(AssetId<SurfaceUiMaterial>, SurfaceParameterKey)>,
+}
 
-    let mut published = PublishedSurfaceBindings {
-        image_generations,
-        ..Default::default()
-    };
-    for (material_id, selector, mut material, image, generation, encoding, y_inverted) in resolved {
-        material.parameters.flags = UVec2::new(encoding_flag(encoding), u32::from(y_inverted));
-        let parameters = material.parameters;
-        if let Some(mut materials) = app
-            .world_mut()
-            .get_resource_mut::<Assets<SurfaceUiMaterial>>()
-            && materials.get(material_id) != Some(&material)
-        {
-            match materials.insert(material_id, material) {
-                Ok(()) => assets_changed = true,
-                Err(error) => warn!(%error, ?material_id, "could not refresh a surface material"),
+impl SurfaceBindingPublisher {
+    pub(crate) fn publish(
+        &mut self,
+        app: &mut App,
+        valid_images: &HashSet<AssetId<Image>>,
+    ) -> bool {
+        let mut assets_changed = false;
+        self.published.desired.clear();
+        self.published.image_generations.clear();
+        self.published.material_parameters.clear();
+        self.material_updates.clear();
+        self.selector_updates.clear();
+
+        // Native imports and uploaded SHM textures retain their GPU identity. Image
+        // assets supplied as CPU pixels can replace that identity during extraction,
+        // so only their latest generation can remain cached.
+        for &image in valid_images {
+            self.published.image_generations.insert(image, 0);
+        }
+
+        let world = app.world();
+        if let (Some(selectors), Some(registry), Some(materials)) = (
+            world.get_resource::<MaterialSelectorRegistry>(),
+            world.get_resource::<SurfaceRegistry>(),
+            world.get_resource::<Assets<SurfaceUiMaterial>>(),
+        ) {
+            for (&material_id, selector) in &selectors.0 {
+                let Some(buffer) = registry
+                    .entries
+                    .get(&selector.surface)
+                    .and_then(|entry| entry.buffers.get(&selector.layer))
+                else {
+                    continue;
+                };
+                let Some(material) = materials.get(material_id) else {
+                    continue;
+                };
+                let (image, generation, encoding, y_inverted) = if let Some(displayed) =
+                    &buffer.displayed_dmabuf
+                    && self
+                        .published
+                        .image_generations
+                        .contains_key(&displayed.image.id())
+                {
+                    (
+                        displayed.image.id(),
+                        0,
+                        displayed.encoding,
+                        displayed.y_inverted,
+                    )
+                } else if buffer.encoding != SurfaceImageEncoding::Unbound {
+                    (buffer.image.id(), buffer.generation, buffer.encoding, false)
+                } else {
+                    (
+                        buffer.image.id(),
+                        buffer.generation,
+                        SurfaceImageEncoding::Unbound,
+                        false,
+                    )
+                };
+                self.published
+                    .image_generations
+                    .insert(buffer.image.id(), buffer.generation);
+
+                let mut parameters = material.parameters;
+                parameters.flags = UVec2::new(encoding_flag(encoding), u32::from(y_inverted));
+                if material.parameters != parameters {
+                    self.material_updates.push((material_id, parameters));
+                }
+                let parameter_key: SurfaceParameterKey = parameters.into();
+                if selector.parameters != parameter_key {
+                    self.selector_updates.push((material_id, parameter_key));
+                }
+                self.published.desired.insert(
+                    material_id,
+                    PublishedSurfaceBinding {
+                        image,
+                        generation,
+                        parameters,
+                    },
+                );
+                self.published
+                    .material_parameters
+                    .insert(material_id, parameter_key);
             }
         }
-        if let Some(mut selectors) = app
-            .world_mut()
-            .get_resource_mut::<MaterialSelectorRegistry>()
-            && let Some(current) = selectors.0.get_mut(&material_id)
-            && current.surface == selector.surface
-            && current.layer == selector.layer
+
+        if !self.material_updates.is_empty()
+            && let Some(mut materials) = app
+                .world_mut()
+                .get_resource_mut::<Assets<SurfaceUiMaterial>>()
         {
-            current.parameters = parameters.into();
+            for (material_id, parameters) in self.material_updates.drain(..) {
+                if let Some(mut material) = materials.get_mut(material_id) {
+                    material.parameters = parameters;
+                    assets_changed = true;
+                }
+            }
         }
-        published.desired.insert(
-            material_id,
-            PublishedSurfaceBinding {
-                image,
-                generation,
-                parameters,
-            },
-        );
-        published
-            .material_parameters
-            .insert(material_id, parameters.into());
+        if !self.selector_updates.is_empty()
+            && let Some(mut selectors) = app
+                .world_mut()
+                .get_resource_mut::<MaterialSelectorRegistry>()
+        {
+            for (material_id, parameter_key) in self.selector_updates.drain(..) {
+                if let Some(current) = selectors.0.get_mut(&material_id) {
+                    current.parameters = parameter_key;
+                }
+            }
+        }
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            if let Some(mut target) = render_app
+                .world_mut()
+                .get_resource_mut::<PublishedSurfaceBindings>()
+            {
+                std::mem::swap(&mut *target, &mut self.published);
+            } else {
+                render_app
+                    .world_mut()
+                    .insert_resource(std::mem::take(&mut self.published));
+            }
+        }
+        assets_changed
     }
-    if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
-        render_app.world_mut().insert_resource(published);
-    }
-    assets_changed
 }
 
 #[derive(SystemParam)]
