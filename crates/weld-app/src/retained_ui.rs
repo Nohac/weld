@@ -1,9 +1,11 @@
 //! Reuses prepared UI geometry while scene dependencies remain unchanged.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use bevy::{
     app::{App, Inherited, Propagate},
-    asset::{Asset, AssetEvent},
+    asset::{Asset, AssetEvent, AssetId},
     camera::{Camera, Camera3d, ClearColor, visibility::VisibleEntities},
     ecs::{
         change_detection::{DetectChanges, Tick},
@@ -21,6 +23,7 @@ use bevy::{
     },
     image::{Image, TextureAtlasLayout},
     mesh::{Mesh2d, Mesh3d},
+    picking::hover::PickingInteraction,
     render::{
         ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
         render_asset::RenderAssets, render_resource::PipelineCache,
@@ -72,6 +75,11 @@ struct SceneChanges {
     needs_settling: bool,
 }
 
+/// Externally bound client-surface placeholder image IDs whose lifecycle is
+/// managed by `SurfaceBindingCache` rather than Bevy UI extraction.
+#[derive(Resource, Default)]
+struct IgnoredImageAssets(HashSet<AssetId<Image>>);
+
 #[derive(Resource)]
 struct PreparedUi {
     rebuild: bool,
@@ -91,7 +99,7 @@ pub(crate) fn install(app: &mut App) {
     check.set_executor(SingleThreadedExecutor::new());
     check.add_systems((
         detect_components,
-        detect_assets::<Image>,
+        detect_image_assets,
         detect_assets::<Shader>,
         detect_assets::<Font>,
         detect_assets::<TextureAtlasLayout>,
@@ -100,6 +108,7 @@ pub(crate) fn install(app: &mut App) {
     ));
     app.init_resource::<RetainedUiSettings>()
         .init_resource::<SceneChanges>()
+        .init_resource::<IgnoredImageAssets>()
         .init_resource::<RetainedUiStats>()
         .add_schedule(check);
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -179,6 +188,67 @@ pub(crate) fn configure_batch_cleanup(app: &mut App) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn ignore_external_image_asset(world: &mut World, id: AssetId<Image>) {
+    if let Some(mut ignored) = world.get_resource_mut::<IgnoredImageAssets>() {
+        ignored.0.insert(id);
+    }
+}
+
+/// Syncs `PreparedUi`'s GPU-image baseline across external DMA-BUF installs or
+/// prunes so client buffer rotations do not force full UI rebuilds.
+pub(crate) fn acknowledge_external_gpu_images(app: &mut App, before: Option<Tick>) {
+    let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+        return;
+    };
+    let after = render_app
+        .world()
+        .get_resource_ref::<RenderAssets<GpuImage>>()
+        .map(|images| images.last_changed());
+    if let Some(mut state) = render_app.world_mut().get_resource_mut::<PreparedUi>()
+        && state.images_tick == before
+    {
+        state.images_tick = after;
+    }
+}
+
+fn detect_image_assets(
+    messages: Option<Res<Messages<AssetEvent<Image>>>>,
+    mut cursor: Local<MessageCursor<AssetEvent<Image>>>,
+    mut ignored: Option<ResMut<IgnoredImageAssets>>,
+    mut changes: ResMut<SceneChanges>,
+) {
+    let Some(messages) = messages else {
+        return;
+    };
+    if cursor.missed_messages(&messages) > 0 {
+        changes.dirty = true;
+        changes.needs_settling = true;
+        tracing::trace!(target: "weld_render_cache", asset = std::any::type_name::<Image>(), "UI asset events overflowed");
+    }
+    for event in cursor.read(&messages) {
+        let (id, removed) = match *event {
+            AssetEvent::Added { id }
+            | AssetEvent::Modified { id }
+            | AssetEvent::LoadedWithDependencies { id } => (id, false),
+            AssetEvent::Removed { id } => (id, true),
+            AssetEvent::Unused { .. } => continue,
+        };
+        let external = ignored.as_mut().is_some_and(|ignored| {
+            if removed {
+                ignored.0.remove(&id)
+            } else {
+                ignored.0.contains(&id)
+            }
+        });
+        if external {
+            continue;
+        }
+        changes.dirty = true;
+        changes.needs_settling = true;
+        tracing::trace!(target: "weld_render_cache", asset = std::any::type_name::<Image>(), "UI asset changed");
+    }
+}
+
 fn detect_assets<A: Asset>(
     messages: Option<Res<Messages<AssetEvent<A>>>>,
     mut cursor: Local<MessageCursor<AssetEvent<A>>>,
@@ -250,6 +320,7 @@ fn detect_components(
     // VisibleEntities is the mesh/sprite visibility list, rebuilt each update.
     let intermediates = [
         components.component_id::<VisibleEntities>(),
+        components.component_id::<PickingInteraction>(),
         components.component_id::<Propagate<ComputedUiTargetCamera>>(),
         components.component_id::<Inherited<ComputedUiTargetCamera>>(),
         components.component_id::<Propagate<ComputedUiRenderTargetInfo>>(),
@@ -541,6 +612,91 @@ mod tests {
         assert!(
             !has_pending_text_layout(&mut world),
             "unchanged failed text must not spin forever"
+        );
+    }
+
+    #[test]
+    fn hover_picking_interaction_does_not_invalidate_retained_ui() {
+        let mut app = App::new();
+        app.init_resource::<SceneChanges>()
+            .add_systems(CheckUiChanges, detect_components);
+        let entity = app
+            .world_mut()
+            .spawn((Node::default(), PickingInteraction::None))
+            .id();
+        assert!(check(&mut app));
+        assert!(!check(&mut app));
+        *app.world_mut()
+            .get_mut::<PickingInteraction>(entity)
+            .expect("picking interaction") = PickingInteraction::Hovered;
+        assert!(
+            !check(&mut app),
+            "hover transitions alone must not invalidate retained UI"
+        );
+        *app.world_mut()
+            .get_mut::<PickingInteraction>(entity)
+            .expect("picking interaction") = PickingInteraction::Pressed;
+        assert!(
+            !check(&mut app),
+            "press transitions alone must not invalidate retained UI"
+        );
+    }
+
+    #[test]
+    fn ignored_external_image_assets_do_not_invalidate_retained_ui() {
+        use bevy::asset::{AssetApp, AssetPlugin, Assets, RenderAssetUsages};
+
+        let mut app = App::new();
+        app.add_plugins((bevy::app::TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<SceneChanges>()
+            .init_resource::<IgnoredImageAssets>()
+            .add_systems(CheckUiChanges, detect_image_assets);
+
+        let placeholder = Image::new_uninit(
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureDimension::D2,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(placeholder);
+        ignore_external_image_asset(app.world_mut(), handle.id());
+
+        app.update();
+        assert!(
+            !check(&mut app),
+            "ignored DMA-BUF placeholder creation must not invalidate retained UI"
+        );
+
+        let id = handle.id();
+        app.world_mut().resource_mut::<Assets<Image>>().remove(id);
+        drop(handle);
+        app.update();
+        assert!(
+            !check(&mut app),
+            "ignored DMA-BUF placeholder removal must not invalidate retained UI"
+        );
+        app.update();
+        assert!(
+            !check(&mut app),
+            "subsequent asset tracking after placeholder drop must stay clean"
+        );
+
+        let _ui_icon = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        app.update();
+        assert!(
+            check(&mut app),
+            "ordinary UI image asset additions must still invalidate retained UI"
         );
     }
 }

@@ -62,15 +62,18 @@ impl ServerState {
         let mut map = layer_map_for_output(&output);
         map.arrange();
         let zone = map.non_exclusive_zone();
-        self.pending_work_areas.insert(
-            output_id,
-            LogicalRect::from_min_size(
-                f64::from(zone.loc.x),
-                f64::from(zone.loc.y),
-                f64::from(zone.size.w),
-                f64::from(zone.size.h),
-            ),
+        let work_area = LogicalRect::from_min_size(
+            f64::from(zone.loc.x),
+            f64::from(zone.loc.y),
+            f64::from(zone.size.w),
+            f64::from(zone.size.h),
         );
+        let mut layout_changed = false;
+        if self.published_work_areas.get(&output_id) != Some(&work_area) {
+            self.published_work_areas.insert(output_id, work_area);
+            self.pending_work_areas.insert(output_id, work_area);
+            layout_changed = true;
+        }
         let layouts = map
             .layers()
             .enumerate()
@@ -106,12 +109,15 @@ impl ServerState {
                 continue;
             }
             layer.published = Some(state);
+            layout_changed = true;
             self.pending_surface_events.push_back(PendingSurfaceEvent {
                 surface: id,
                 kind: PendingSurfaceEventKind::Role(ClientSurfaceRole::Layer(state)),
             });
         }
-        self.presentation_requested = true;
+        if layout_changed {
+            self.presentation_requested = true;
+        }
     }
 
     pub(super) fn commit_layer(&mut self, root: &WlSurface) -> bool {

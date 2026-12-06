@@ -75,11 +75,21 @@ pub(super) fn sync(
                     .iter_mut()
                     .find(|(_, projection, ..)| projection.0 == output)
             {
-                content.surface = surface;
-                node.left = px(location.x);
-                node.top = px(location.y);
-                *target = UiTargetCamera(camera);
-                *local_transform = transform;
+                if content.surface != surface {
+                    content.surface = surface;
+                }
+                let expected_left = px(location.x);
+                let expected_top = px(location.y);
+                if node.left != expected_left || node.top != expected_top {
+                    node.left = expected_left;
+                    node.top = expected_top;
+                }
+                if target.0 != camera {
+                    *target = UiTargetCamera(camera);
+                }
+                if *local_transform != transform {
+                    *local_transform = transform;
+                }
                 retained.push(entity);
             } else {
                 commands.spawn((

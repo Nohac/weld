@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use bevy::{
     app::App,
     asset::{Assets, Handle, RenderAssetUsages},
-    ecs::change_detection::Mut,
+    ecs::change_detection::{DetectChanges, Mut},
     image::Image,
     render::{
         RenderApp,
@@ -31,7 +31,6 @@ pub(crate) struct DmabufImporter {
     manager: DmabufManager,
     handles: HashMap<ImportId, Handle<Image>>,
     installed: HashSet<ImportId>,
-    assets_changed: bool,
 }
 
 impl DmabufImporter {
@@ -44,7 +43,6 @@ impl DmabufImporter {
             manager,
             handles: HashMap::new(),
             installed: HashSet::new(),
-            assets_changed: false,
         }))
     }
 
@@ -60,7 +58,6 @@ impl DmabufImporter {
         let handle = if let Some(handle) = self.handles.get(&staged.id) {
             handle.clone()
         } else {
-            self.assets_changed = true;
             let image = Image::new_uninit(
                 staged.extent,
                 wgpu::TextureDimension::D2,
@@ -72,6 +69,7 @@ impl DmabufImporter {
                 .get_resource_mut::<Assets<Image>>()
                 .context("Bevy image assets are unavailable")?
                 .add(image);
+            crate::retained_ui::ignore_external_image_asset(app.world_mut(), handle.id());
             self.handles.insert(staged.id, handle.clone());
             handle
         };
@@ -94,13 +92,11 @@ impl DmabufImporter {
             manager,
             handles,
             installed,
-            assets_changed,
         } = self;
         let mut registry = BevyImageRegistry {
             app,
             handles,
             installed,
-            assets_changed,
         };
         match manager.prepare_render(&referenced, &mut registry) {
             Ok(promoted) => promote_dmabuf_sources(registry.app.world_mut(), &promoted),
@@ -117,19 +113,13 @@ impl DmabufImporter {
             manager,
             handles,
             installed,
-            assets_changed,
         } = self;
         let mut registry = BevyImageRegistry {
             app,
             handles,
             installed,
-            assets_changed,
         };
         manager.finish_render(&mut registry)
-    }
-
-    pub(crate) fn take_asset_changes(&mut self) -> bool {
-        std::mem::take(&mut self.assets_changed)
     }
 
     pub(crate) fn installed_image_ids(&self) -> HashSet<bevy::asset::AssetId<Image>> {
@@ -164,7 +154,6 @@ struct BevyImageRegistry<'a> {
     app: &'a mut App,
     handles: &'a mut HashMap<ImportId, Handle<Image>>,
     installed: &'a mut HashSet<ImportId>,
-    assets_changed: &'a mut bool,
 }
 
 impl ImportedImageRegistry for BevyImageRegistry<'_> {
@@ -177,6 +166,11 @@ impl ImportedImageRegistry for BevyImageRegistry<'_> {
         {
             return Ok(());
         }
+        let before = self
+            .app
+            .get_sub_app(RenderApp)
+            .and_then(|render| render.world().get_resource_ref::<RenderAssets<GpuImage>>())
+            .map(|images| images.last_changed());
         let render_app = self
             .app
             .get_sub_app_mut(RenderApp)
@@ -226,14 +220,15 @@ impl ImportedImageRegistry for BevyImageRegistry<'_> {
                     Ok(())
                 },
             )
-            .context("Bevy GPU image assets are unavailable")?
+            .context("Bevy GPU image assets are unavailable")??;
+        crate::retained_ui::acknowledge_external_gpu_images(self.app, before);
+        Ok(())
     }
 
     fn prune(&mut self, images: &[ImportId]) {
         if images.is_empty() {
             return;
         }
-        *self.assets_changed = true;
         for id in images {
             self.installed.remove(id);
         }
@@ -241,6 +236,11 @@ impl ImportedImageRegistry for BevyImageRegistry<'_> {
             .iter()
             .filter_map(|id| self.handles.remove(id))
             .collect::<Vec<_>>();
+        let before = self
+            .app
+            .get_sub_app(RenderApp)
+            .and_then(|render| render.world().get_resource_ref::<RenderAssets<GpuImage>>())
+            .map(|images| images.last_changed());
         if let Some(render_app) = self.app.get_sub_app_mut(RenderApp) {
             let _ = render_app.world_mut().try_resource_scope(
                 |world, mut images: Mut<RenderAssets<GpuImage>>| {
@@ -255,6 +255,7 @@ impl ImportedImageRegistry for BevyImageRegistry<'_> {
                 },
             );
         }
+        crate::retained_ui::acknowledge_external_gpu_images(self.app, before);
         if let Some(mut assets) = self.app.world_mut().get_resource_mut::<Assets<Image>>() {
             for handle in handles {
                 assets.remove(handle.id());

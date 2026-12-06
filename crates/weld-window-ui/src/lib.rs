@@ -370,8 +370,13 @@ fn sync_client_presentation_metrics(
         else {
             continue;
         };
-        offset.0 = mapped.visual_offset;
-        anchor.0 = -mapped.visual_offset;
+        if offset.0 != mapped.visual_offset {
+            offset.0 = mapped.visual_offset;
+        }
+        let expected_anchor = -mapped.visual_offset;
+        if anchor.0 != expected_anchor {
+            anchor.0 = expected_anchor;
+        }
         match (
             mapped.has_visual_overflow() || fullscreen.contains(presentation.0),
             shadow.is_some(),
@@ -585,22 +590,30 @@ fn sync_popup_presentations(
 ) {
     for (root, claim, mut node, mut z_index, parent) in &mut roots {
         let Ok((popup, Some(mapped), primary)) = popups.get(claim.0) else {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         };
         if primary.entity() != root {
             continue;
         }
         let Some(window) = clients.window_for_surface(popup.owner) else {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         };
         let Ok((presentation, WindowVisibility::Visible, None)) = windows.get(window) else {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         };
         let Ok(anchor) = anchors.get(presentation.entity()) else {
-            node.display = Display::None;
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
             continue;
         };
         if parent.is_none_or(|parent| parent.parent() != presentation.entity()) {
@@ -742,5 +755,113 @@ fn popup_node(position: Vec2, visible: bool) -> Node {
             Display::None
         },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::{
+        change_detection::{DetectChanges, Ref},
+        schedule::Schedule,
+        world::World,
+    };
+    use weld_app::surface::{
+        ClientId, ClientProvenance, ClientSource, ClientSourceId, ClientSurface, SurfaceAlphaMode,
+        SurfaceId,
+    };
+    use weld_window::{OccupiesWindow, WindowId};
+
+    #[test]
+    fn unchanged_csd_metrics_do_not_mark_presentation_dirty() {
+        let mut world = World::new();
+        let source_id = ClientSourceId::new(1);
+        let surface = SurfaceId::new(ClientId::new(source_id, 1), 1);
+        let mapped = MappedSurface {
+            logical_size: Vec2::new(400.0, 300.0),
+            visual_offset: Vec2::new(-8.0, -6.0),
+            visual_size: Vec2::new(416.0, 312.0),
+            alpha_mode: SurfaceAlphaMode::Preserved,
+            opaque: false,
+        };
+        let window = world
+            .spawn(ManagedWindow {
+                id: WindowId::new(1),
+            })
+            .id();
+        world.spawn((
+            ClientSource {
+                id: source_id,
+                provenance: ClientProvenance::Local,
+            },
+            ClientSurface { surface },
+            ClientToplevel { surface },
+            ClientDecorated,
+            OccupiesWindow(window),
+            mapped,
+        ));
+        let root = world
+            .spawn((
+                PresentsWindow(window),
+                client::ClientWindowPresentation,
+                PresentationOffset(mapped.visual_offset),
+                WindowGeometryAnchor(-mapped.visual_offset),
+            ))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(sync_client_presentation_metrics);
+        schedule.run(&mut world);
+        world.clear_trackers();
+
+        schedule.run(&mut world);
+        assert!(
+            !world
+                .query::<Ref<PresentationOffset>>()
+                .get(&world, root)
+                .expect("offset")
+                .is_changed(),
+            "unchanged visual_offset must not bump PresentationOffset change tick"
+        );
+        assert!(
+            !world
+                .query::<Ref<WindowGeometryAnchor>>()
+                .get(&world, root)
+                .expect("anchor")
+                .is_changed(),
+            "unchanged visual_offset must not bump WindowGeometryAnchor change tick"
+        );
+    }
+
+    #[test]
+    fn hidden_popup_does_not_mark_node_dirty() {
+        let mut world = World::new();
+        let missing_popup = world.spawn_empty().id();
+        let root = world
+            .spawn((
+                PresentsSurface(missing_popup),
+                popup::PopupPresentation,
+                Node {
+                    display: Display::None,
+                    ..Default::default()
+                },
+                ZIndex(0),
+            ))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(sync_popup_presentations);
+        schedule.run(&mut world);
+        world.clear_trackers();
+
+        schedule.run(&mut world);
+        assert!(
+            !world
+                .query::<Ref<Node>>()
+                .get(&world, root)
+                .expect("node")
+                .is_changed(),
+            "already-hidden popup must not bump Node change tick"
+        );
     }
 }

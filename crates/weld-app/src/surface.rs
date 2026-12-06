@@ -574,7 +574,7 @@ struct SurfaceRegistry {
 #[derive(Resource, Default)]
 struct MaterialSelectorRegistry(HashMap<AssetId<SurfaceUiMaterial>, MaterialSelector>);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct MaterialSelector {
     surface: SurfaceId,
     layer: SurfaceLayerId,
@@ -1895,26 +1895,35 @@ fn update_surface_material(
     surface: SurfaceId,
     layer: SurfaceLayerId,
 ) {
-    if let Some(material) = materials.get(&node.0) {
-        expected.parameters.clip = material.parameters.clip;
-    }
-    let parameters = expected.parameters.into();
-    if let Some(mut material) = materials.get_mut(&node.0) {
-        if *material != expected {
-            *material = expected;
-        }
+    let needs_update = if let Some(current) = materials.get(&node.0) {
+        expected.parameters.clip = current.parameters.clip;
+        *current != expected
     } else {
         selectors.0.remove(&node.0.id());
+        let parameters = expected.parameters.into();
         node.0 = materials.add(expected);
+        selectors.0.insert(
+            node.0.id(),
+            MaterialSelector {
+                surface,
+                layer,
+                parameters,
+            },
+        );
+        return;
+    };
+    let parameters = expected.parameters.into();
+    if needs_update && let Some(mut material) = materials.get_mut(&node.0) {
+        *material = expected;
     }
-    selectors.0.insert(
-        node.0.id(),
-        MaterialSelector {
-            surface,
-            layer,
-            parameters,
-        },
-    );
+    let selector = MaterialSelector {
+        surface,
+        layer,
+        parameters,
+    };
+    if selectors.0.get(&node.0.id()) != Some(&selector) {
+        selectors.0.insert(node.0.id(), selector);
+    }
 }
 
 fn clear_surface_material(

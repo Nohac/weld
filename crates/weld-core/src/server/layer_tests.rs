@@ -334,3 +334,57 @@ fn panel_reservation_launcher_focus_and_remap_follow_protocol_lifecycle() {
         .1;
     assert_eq!(area.height(), 600.0);
 }
+
+#[test]
+#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
+fn unchanged_layer_buffer_commit_skips_work_area_and_presentation_wake() {
+    let mut f = Fixture::new();
+    let root = f.surface(92);
+    let layer = f
+        .observer
+        .layers
+        .as_ref()
+        .expect("layer shell")
+        .get_layer_surface(
+            &root,
+            None,
+            zwlr_layer_shell_v1::Layer::Top,
+            "steady-bar".into(),
+            &f.queue.handle(),
+            (),
+        );
+    layer.set_anchor(
+        zwlr_layer_surface_v1::Anchor::Top
+            | zwlr_layer_surface_v1::Anchor::Left
+            | zwlr_layer_surface_v1::Anchor::Right,
+    );
+    layer.set_size(0, 28);
+    layer.set_exclusive_zone(28);
+    root.commit();
+    f.sync();
+    root.attach(Some(&f.buffer()), 0, 0);
+    root.commit();
+    f.sync();
+    let initial = f
+        .server
+        .take_output_work_areas()
+        .find(|(output, _)| *output == OutputId::new(1))
+        .expect("initial work area")
+        .1;
+    assert_eq!((initial.min_y(), initial.height()), (28.0, 572.0));
+    f.server.presentation_requested = false;
+
+    // A content-only buffer commit on the mapped layer must not re-publish the
+    // unchanged work area or request a layout/presentation wake.
+    root.attach(Some(&f.buffer()), 0, 0);
+    root.commit();
+    f.sync();
+    assert!(
+        f.server.take_output_work_areas().next().is_none(),
+        "unchanged layer commit must not re-emit pending work area"
+    );
+    assert!(
+        !f.server.presentation_requested(),
+        "unchanged layer commit must not request presentation wake"
+    );
+}

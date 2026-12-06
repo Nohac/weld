@@ -556,12 +556,7 @@ impl AppShell {
         }
         self.presentation_prepared = true;
         let changed = crate::surface_impl::prepare_surface_events(self.app.world_mut());
-        let assets_changed = self
-            .dmabuf_importer
-            .as_mut()
-            .is_some_and(DmabufImporter::take_asset_changes);
         changed
-            || assets_changed
             || self.pending_surfaces.has_pending()
             || crate::retained_ui::requires_main_update(self.app.world_mut())
     }
@@ -1130,11 +1125,7 @@ impl HostPolicy for AppShell {
         AppShell::prepare_presentation(self)
     }
     fn take_policy_wake(&mut self) -> bool {
-        let pending = std::mem::take(&mut self.render_assets_pending)
-            | self
-                .dmabuf_importer
-                .as_mut()
-                .is_some_and(DmabufImporter::take_asset_changes);
+        let pending = std::mem::take(&mut self.render_assets_pending);
         pending
             | self
                 .app
