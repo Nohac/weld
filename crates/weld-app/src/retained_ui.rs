@@ -6,13 +6,17 @@ use anyhow::{Context, Result, ensure};
 use bevy::{
     app::{App, Inherited, Propagate},
     asset::{Asset, AssetEvent, AssetId},
-    camera::{Camera, Camera3d, ClearColor, visibility::VisibleEntities},
+    camera::{
+        Camera, Camera2d, Camera3d, CameraOutputMode, ClearColor, ClearColorConfig,
+        CompositingSpace, Hdr, ManualTextureViewHandle, RenderTarget, visibility::VisibleEntities,
+    },
+    color::LinearRgba,
     ecs::{
         change_detection::{DetectChanges, Tick},
         component::{Component, Components},
         entity::Entity,
         message::{MessageCursor, Messages},
-        query::{Changed, Or, QueryState, With, Without},
+        query::{Changed, Has, Or, QueryState, With, Without},
         resource::{IsResource, Resource},
         schedule::{
             IntoScheduleConfigs, Schedule, ScheduleCleanupPolicy, ScheduleLabel,
@@ -22,12 +26,20 @@ use bevy::{
         world::{EntityRef, World},
     },
     image::{Image, TextureAtlasLayout},
+    math::UVec2,
     mesh::{Mesh2d, Mesh3d},
     picking::hover::PickingInteraction,
     render::{
         ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
-        render_asset::RenderAssets, render_resource::PipelineCache,
-        sync_world::TemporaryRenderEntity, texture::GpuImage,
+        camera::{ExtractedCamera, SortedCameras},
+        gpu_readback::Readback,
+        render_asset::RenderAssets,
+        render_phase::{TrackedRenderPass, ViewSortedRenderPhases},
+        render_resource::{PipelineCache, TextureView},
+        renderer::{RenderDevice, RenderQueue},
+        sync_world::{RenderEntity, TemporaryRenderEntity},
+        texture::{GpuImage, ManualTextureViews},
+        view::{ExtractedView, RetainedViewEntity, ViewTarget, screenshot::Screenshot},
     },
     shader::Shader,
     sprite::Sprite,
@@ -36,7 +48,9 @@ use bevy::{
         BorderColor, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, Node, UiScale,
         widget::ViewportNode,
     },
-    ui_render::{RenderUiSystems, UiBatch, clear_batches},
+    ui_render::{
+        RenderUiSystems, TransparentUi, UiBatch, UiCameraView, UiViewTarget, clear_batches,
+    },
 };
 
 /// Requests full preparation for custom rendering driven by external state or time.
@@ -59,6 +73,8 @@ pub struct RetainedUiStats {
     pub prepared_frames: u64,
     /// Frames submitted with retained UI batches.
     pub reused_frames: u64,
+    /// Subset of `reused_frames` submitted directly on `wgpu` without running Bevy's `RenderApp`.
+    pub native_replayed_frames: u64,
     /// Whether the latest frame selected full preparation.
     pub last_prepared: bool,
 }
@@ -111,6 +127,8 @@ pub(crate) fn install(app: &mut App) {
         .init_resource::<IgnoredImageAssets>()
         .init_resource::<RetainedUiStats>()
         .add_schedule(check);
+    let replay_state = NativeReplayState::new(app.world_mut());
+    app.insert_resource(replay_state);
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
@@ -446,6 +464,245 @@ pub(crate) fn render(app: &mut App) -> Result<()> {
     render_with_main_check(app, true)
 }
 
+type ReplayCameraQuery = (
+    &'static Camera,
+    &'static RenderTarget,
+    Option<&'static RenderEntity>,
+    Option<&'static Hdr>,
+    Option<&'static CompositingSpace>,
+    Has<Camera2d>,
+);
+
+struct ReplayTarget {
+    handle: ManualTextureViewHandle,
+    render_camera: Entity,
+    out_view: TextureView,
+    out_size: UVec2,
+    out_format: wgpu::TextureFormat,
+    clear_color: wgpu::Color,
+}
+
+#[derive(Resource)]
+struct NativeReplayState {
+    continuous: QueryState<(), ContinuousRender>,
+    readbacks: QueryState<(), Or<(With<Screenshot>, With<Readback>)>>,
+    cameras: QueryState<ReplayCameraQuery>,
+    targets: Vec<ReplayTarget>,
+    resolved_views: Vec<(Entity, RetainedViewEntity)>,
+}
+
+impl NativeReplayState {
+    fn new(world: &mut World) -> Self {
+        Self {
+            continuous: world.query_filtered::<(), ContinuousRender>(),
+            readbacks: world.query_filtered::<(), Or<(With<Screenshot>, With<Readback>)>>(),
+            cameras: world.query::<ReplayCameraQuery>(),
+            targets: Vec::with_capacity(4),
+            resolved_views: Vec::with_capacity(4),
+        }
+    }
+}
+
+fn try_replay_prepared_ui(app: &mut App) -> bool {
+    if tracing::enabled!(target: "weld_render_state", tracing::Level::DEBUG) {
+        return false;
+    }
+    if !app.world().contains_resource::<NativeReplayState>()
+        || !app.world().contains_resource::<ManualTextureViews>()
+    {
+        return false;
+    }
+    let Some(mut state) = app.world_mut().remove_resource::<NativeReplayState>() else {
+        return false;
+    };
+    let replayed = replay_prepared_ui_with_state(app, &mut state);
+    app.world_mut().insert_resource(state);
+    replayed
+}
+
+fn replay_prepared_ui_with_state(app: &mut App, state: &mut NativeReplayState) -> bool {
+    state.targets.clear();
+    state.resolved_views.clear();
+
+    {
+        let main_world = app.world();
+        if state.continuous.iter(main_world).next().is_some()
+            || state.readbacks.iter(main_world).next().is_some()
+        {
+            return false;
+        }
+        let default_clear = main_world
+            .get_resource::<ClearColor>()
+            .map(|clear| clear.0)
+            .unwrap_or_else(|| ClearColor::default().0);
+        let manual_views = main_world.resource::<ManualTextureViews>();
+        for (camera, render_target, render_entity, hdr, compositing_space, is_2d) in
+            state.cameras.iter(main_world)
+        {
+            if !camera.is_active {
+                continue;
+            }
+            if !is_2d
+                || hdr.is_some()
+                || !matches!(compositing_space, None | Some(CompositingSpace::Linear))
+            {
+                return false;
+            }
+            let RenderTarget::TextureView(handle) = *render_target else {
+                return false;
+            };
+            if state
+                .targets
+                .iter()
+                .any(|existing| existing.handle == handle)
+            {
+                return false;
+            }
+            let CameraOutputMode::Write {
+                blend_state: None, ..
+            } = camera.output_mode
+            else {
+                return false;
+            };
+            let clear_color = match camera.clear_color {
+                ClearColorConfig::Default => LinearRgba::from(default_clear).into(),
+                ClearColorConfig::Custom(color) => LinearRgba::from(color).into(),
+                ClearColorConfig::None => return false,
+            };
+            let Some(render_camera) = render_entity.map(RenderEntity::id) else {
+                return false;
+            };
+            let Some(manual_view) = manual_views.get(&handle) else {
+                return false;
+            };
+            state.targets.push(ReplayTarget {
+                handle,
+                render_camera,
+                out_view: manual_view.texture_view.clone(),
+                out_size: manual_view.size,
+                out_format: manual_view.view_format,
+                clear_color,
+            });
+        }
+    }
+    if state.targets.is_empty() {
+        return false;
+    }
+
+    let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+        return false;
+    };
+    let render_world = render_app.world_mut();
+    if !crate::surface_impl::prepare_surface_bindings_direct(render_world) {
+        return false;
+    }
+
+    let Some(sorted_cameras) = render_world.get_resource::<SortedCameras>() else {
+        return false;
+    };
+    if sorted_cameras.0.len() != state.targets.len() {
+        return false;
+    }
+    let (Some(pipeline_cache), Some(transparent_phases)) = (
+        render_world.get_resource::<PipelineCache>(),
+        render_world.get_resource::<ViewSortedRenderPhases<TransparentUi>>(),
+    ) else {
+        return false;
+    };
+
+    for target in &state.targets {
+        let Ok(camera_ref) = render_world.get_entity(target.render_camera) else {
+            return false;
+        };
+        let (Some(extracted_camera), Some(view_target), Some(ui_camera_view)) = (
+            camera_ref.get::<ExtractedCamera>(),
+            camera_ref.get::<ViewTarget>(),
+            camera_ref.get::<UiCameraView>(),
+        ) else {
+            return false;
+        };
+        if extracted_camera.hdr
+            || extracted_camera.viewport.is_some()
+            || extracted_camera.physical_target_size != Some(target.out_size)
+            || view_target.main_texture_format() != target.out_format
+        {
+            return false;
+        }
+        let Ok(ui_view_ref) = render_world.get_entity(ui_camera_view.0) else {
+            return false;
+        };
+        let (Some(extracted_view), Some(ui_view_target)) = (
+            ui_view_ref.get::<ExtractedView>(),
+            ui_view_ref.get::<UiViewTarget>(),
+        ) else {
+            return false;
+        };
+        if ui_view_target.0 != target.render_camera {
+            return false;
+        }
+        let Some(phase) = transparent_phases.get(&extracted_view.retained_view_entity) else {
+            return false;
+        };
+        if phase
+            .items
+            .values()
+            .any(|item| pipeline_cache.get_render_pipeline(item.pipeline).is_none())
+        {
+            return false;
+        }
+        state
+            .resolved_views
+            .push((ui_camera_view.0, extracted_view.retained_view_entity));
+    }
+
+    let _replay_span = tracing::trace_span!(
+        target: crate::PROFILE_TARGET,
+        "weld_native_retained_ui_replay"
+    )
+    .entered();
+    let render_device = render_world.resource::<RenderDevice>();
+    let mut encoder = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("weld native retained ui replay"),
+    });
+    for (target, &(ui_view_entity, retained_view_entity)) in
+        state.targets.iter().zip(&state.resolved_views)
+    {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("weld native retained ui"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.out_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(target.clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let mut tracked_pass = TrackedRenderPass::new(render_device, pass);
+        let Some(phase) = transparent_phases.get(&retained_view_entity) else {
+            return false;
+        };
+        if !phase.items.is_empty()
+            && let Err(error) = phase.render(&mut tracked_pass, render_world, ui_view_entity)
+        {
+            tracing::warn!(
+                ?error,
+                "native retained UI replay failed; falling back to RenderApp"
+            );
+            return false;
+        }
+    }
+    render_world
+        .resource::<RenderQueue>()
+        .submit([encoder.finish()]);
+    true
+}
+
 pub(crate) fn render_with_main_check(app: &mut App, check_main_world: bool) -> Result<()> {
     let changes = if check_main_world {
         app.world_mut().run_schedule(CheckUiChanges);
@@ -482,18 +739,27 @@ pub(crate) fn render_with_main_check(app: &mut App, check_main_world: bool) -> R
         retire_entities(render_app.world_mut());
     }
     tracing::trace!(target: "weld_render_cache", rebuild, dirty, "UI preparation decision");
-    app.update_sub_app_by_label(RenderApp);
-    let rebuild = app
-        .sub_app(RenderApp)
-        .world()
-        .resource::<PreparedUi>()
-        .rebuild;
+    let native_replayed = !rebuild && try_replay_prepared_ui(app);
+    if !native_replayed {
+        app.update_sub_app_by_label(RenderApp);
+    }
+    let rebuild = if native_replayed {
+        false
+    } else {
+        app.sub_app(RenderApp)
+            .world()
+            .resource::<PreparedUi>()
+            .rebuild
+    };
     let mut stats = app.world_mut().resource_mut::<RetainedUiStats>();
     stats.last_prepared = rebuild;
     if rebuild {
         stats.prepared_frames = stats.prepared_frames.saturating_add(1);
     } else {
         stats.reused_frames = stats.reused_frames.saturating_add(1);
+        if native_replayed {
+            stats.native_replayed_frames = stats.native_replayed_frames.saturating_add(1);
+        }
     }
     if check_main_world {
         app.world_mut().clear_trackers();

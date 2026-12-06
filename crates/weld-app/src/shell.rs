@@ -3028,13 +3028,17 @@ mod tests {
                 .last_prepared
         );
         let replay = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        let stats = *shell
+            .app
+            .world()
+            .resource::<crate::retained_ui::RetainedUiStats>();
         assert!(
-            !shell
-                .app
-                .world()
-                .resource::<crate::retained_ui::RetainedUiStats>()
-                .last_prepared,
+            !stats.last_prepared,
             "a border recolor has no render assets to settle on another frame"
+        );
+        assert!(
+            stats.native_replayed_frames > 0,
+            "unchanged replay should bypass Bevy RenderApp via the native fast path"
         );
         assert_eq!(changed, replay);
         shell
@@ -3044,6 +3048,102 @@ mod tests {
             .enabled = false;
         let reference = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
         assert_eq!(replay, reference, "replay matches full preparation");
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn native_replay_updates_client_surface_pixels_and_reports_sampled_commits() {
+        let (mut shell, _, device, queue) = crate::benchmark::rendering_shell_with_outputs(
+            vec![diagnostic_output(
+                PRIMARY_OUTPUT_ID,
+                LogicalPoint::ZERO,
+                true,
+                0.0,
+            )],
+            |_| {},
+        )
+        .expect("diagnostic GPU shell");
+        let surface = SurfaceId::for_test(42);
+        install_diagnostic_surface(&mut shell, surface, [0, 255, 0, 255]);
+        shell.app.world_mut().spawn((
+            SurfaceNode {
+                surface,
+                view: SurfaceView::FullSurface,
+            },
+            Node::default(),
+        ));
+        for tick in 0..8 {
+            shell.advance_main(tick);
+            render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        }
+        let before_stats = *shell
+            .app
+            .world()
+            .resource::<crate::retained_ui::RetainedUiStats>();
+        assert!(
+            before_stats.native_replayed_frames > 0,
+            "settled scene should already be using native direct replay"
+        );
+
+        // Update client content without calling advance_main (pure content-only frame).
+        update_diagnostic_surface(&mut shell, surface, [255, 0, 0, 255]);
+        let mut frames = Vec::new();
+        assert!(
+            !shell.prepare_presentation(),
+            "same-size content update should not require main policy update"
+        );
+        shell
+            .render_outputs(
+                &[CompositionOutputRequest {
+                    output: PRIMARY_OUTPUT_ID,
+                    destination: CompositionDestination::Owned,
+                }],
+                &mut frames,
+            )
+            .expect("native replay render");
+        let after_stats = *shell
+            .app
+            .world()
+            .resource::<crate::retained_ui::RetainedUiStats>();
+        assert_eq!(
+            after_stats.prepared_frames, before_stats.prepared_frames,
+            "content-only update must not trigger full UI preparation"
+        );
+        assert_eq!(
+            after_stats.native_replayed_frames,
+            before_stats.native_replayed_frames + 1,
+            "content-only update must take the native RenderApp-bypass fast path"
+        );
+        assert_eq!(frames.len(), 1);
+        assert!(
+            frames[0]
+                .surfaces
+                .iter()
+                .any(|sampled| sampled.surface == surface),
+            "native replay must still report sampled client commits for presentation feedback"
+        );
+        let replayed =
+            weld_core::renderer::read_owned_frame_rgba(&device, &queue, &frames[0].frame)
+                .expect("read native replayed pixels");
+        assert!(
+            replayed
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[2] > 200 && pixel[1] == 0),
+            "native replay must display the updated client buffer pixels"
+        );
+
+        shell
+            .app
+            .world_mut()
+            .resource_mut::<crate::retained_ui::RetainedUiSettings>()
+            .enabled = false;
+        let reference = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        assert_eq!(
+            replayed, reference,
+            "native replay pixels must match full Bevy RenderApp output bit-for-bit"
+        );
     }
 
     #[cfg(feature = "test-support")]

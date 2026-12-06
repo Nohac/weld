@@ -53,7 +53,7 @@ use weld_core::dmabuf::ImportId;
 
 #[path = "surface/binding.rs"]
 mod binding;
-pub(crate) use binding::SurfaceBindingPublisher;
+pub(crate) use binding::{SurfaceBindingPublisher, prepare_surface_bindings_direct};
 
 #[path = "surface/clip.rs"]
 mod clip;

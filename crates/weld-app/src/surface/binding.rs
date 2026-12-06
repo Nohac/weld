@@ -6,6 +6,7 @@ use bevy::{
     app::{App, SubApp},
     asset::{AssetId, Assets},
     ecs::{
+        change_detection::Mut,
         resource::Resource,
         schedule::IntoScheduleConfigs,
         system::{Res, ResMut, SystemParam},
@@ -265,6 +266,73 @@ fn prepare_surface_bindings(
     mut materials: ResMut<RenderAssets<PreparedUiMaterial<SurfaceUiMaterial>>>,
     mut cache: ResMut<SurfaceBindingCache>,
 ) {
+    let _ = apply_surface_bindings(
+        &published,
+        &gpu.device,
+        &gpu.queue,
+        &gpu.pipeline_cache,
+        &gpu.pipeline,
+        &gpu.images,
+        &mut materials,
+        &mut cache,
+    );
+}
+
+/// Applies published client surface bindings directly on the render world without
+/// running Bevy's [`Render`](bevy::render::Render) schedule.
+///
+/// Returns `false` if any required pipeline, material, or GPU image is not yet
+/// ready so the caller can fall back to the full render schedule.
+pub(crate) fn prepare_surface_bindings_direct(world: &mut bevy::ecs::world::World) -> bool {
+    if !world.contains_resource::<PublishedSurfaceBindings>()
+        || !world.contains_resource::<SurfaceBindingCache>()
+        || !world.contains_resource::<RenderAssets<PreparedUiMaterial<SurfaceUiMaterial>>>()
+        || !world.contains_resource::<UiMaterialPipeline<SurfaceUiMaterial>>()
+        || !world.contains_resource::<RenderAssets<GpuImage>>()
+        || !world.contains_resource::<PipelineCache>()
+        || !world.contains_resource::<RenderDevice>()
+        || !world.contains_resource::<RenderQueue>()
+    {
+        return false;
+    }
+    world.resource_scope(
+        |world, mut materials: Mut<RenderAssets<PreparedUiMaterial<SurfaceUiMaterial>>>| {
+            world.resource_scope(|world, mut cache: Mut<SurfaceBindingCache>| {
+                let published = world.resource::<PublishedSurfaceBindings>();
+                let device = world.resource::<RenderDevice>();
+                let queue = world.resource::<RenderQueue>();
+                let pipeline_cache = world.resource::<PipelineCache>();
+                let pipeline = world.resource::<UiMaterialPipeline<SurfaceUiMaterial>>();
+                let images = world.resource::<RenderAssets<GpuImage>>();
+                apply_surface_bindings(
+                    published,
+                    device,
+                    queue,
+                    pipeline_cache,
+                    pipeline,
+                    images,
+                    &mut materials,
+                    &mut cache,
+                )
+            })
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared binding update helper invoked from both ECS system and direct render replay"
+)]
+fn apply_surface_bindings(
+    published: &PublishedSurfaceBindings,
+    device: &RenderDevice,
+    queue: &RenderQueue,
+    pipeline_cache: &PipelineCache,
+    pipeline: &UiMaterialPipeline<SurfaceUiMaterial>,
+    images: &RenderAssets<GpuImage>,
+    materials: &mut RenderAssets<PreparedUiMaterial<SurfaceUiMaterial>>,
+    cache: &mut SurfaceBindingCache,
+) -> bool {
     cache.bindings.retain(|key, _| {
         published.material_parameters.get(&key.material) == Some(&key.parameters)
             && published.image_generations.get(&key.image) == Some(&key.generation)
@@ -272,13 +340,16 @@ fn prepare_surface_bindings(
     cache.parameters.retain(|material, buffer| {
         published.material_parameters.get(material) == Some(&(*buffer.get()).into())
     });
+    let mut all_ready = true;
     for (&material_id, desired) in &published.desired {
         let Some(material) = materials.get_mut(material_id) else {
             tracing::trace!(?material_id, "surface material is not prepared yet");
+            all_ready = false;
             continue;
         };
-        let Some(image) = gpu.images.get(desired.image) else {
+        let Some(image) = images.get(desired.image) else {
             tracing::trace!(?material_id, ?desired.image, "surface image is not prepared yet");
+            all_ready = false;
             continue;
         };
         let key = SurfaceBindingCacheKey {
@@ -296,11 +367,12 @@ fn prepare_surface_bindings(
             let parameters = cache.parameters.entry(material_id).or_insert_with(|| {
                 let mut buffer = UniformBuffer::from(desired.parameters);
                 buffer.set_label(Some("weld surface parameters"));
-                buffer.write_buffer(&gpu.device, &gpu.queue);
+                buffer.write_buffer(device, queue);
                 buffer
             });
             let Some(uniform) = parameters.binding() else {
                 warn!(?material_id, "surface parameter buffer is unavailable");
+                all_ready = false;
                 continue;
             };
             let entries = [
@@ -313,17 +385,15 @@ fn prepare_surface_bindings(
                     resource: uniform,
                 },
             ];
-            let layout = gpu
-                .pipeline_cache
-                .get_bind_group_layout(&gpu.pipeline.ui_layout);
+            let layout = pipeline_cache.get_bind_group_layout(&pipeline.ui_layout);
             let bind_group =
-                gpu.device
-                    .create_bind_group("weld stable surface material", &layout, &entries);
+                device.create_bind_group("weld stable surface material", &layout, &entries);
             cache.bindings.insert(key, bind_group.clone());
             bind_group
         };
         material.bind_group = bind_group;
     }
+    all_ready
 }
 
 #[cfg(all(test, feature = "test-support"))]
