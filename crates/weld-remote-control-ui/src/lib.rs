@@ -338,13 +338,20 @@ fn sync_titles(
         } else {
             "Remote control"
         };
-        let label = if label.is_empty() {
-            prefix.to_owned()
+        let title_matches = if label.is_empty() {
+            text.0 == prefix
         } else {
-            format!("{prefix} · {label}")
+            text.0
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(" · "))
+                == Some(label)
         };
-        if text.0 != label {
-            **text = label;
+        if !title_matches {
+            **text = if label.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix} · {label}")
+            };
         }
         color.set_if_neq(TextColor(palette.palette(title.0).foreground));
         font.set_if_neq(settings.title_font.text_font());

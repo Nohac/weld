@@ -3,8 +3,9 @@
 use bevy::{
     asset::Assets,
     ecs::{
-        change_detection::DetectChangesMut,
-        system::{Query, Res},
+        change_detection::{DetectChanges, DetectChangesMut},
+        query::{Added, Changed, Or},
+        system::{ParamSet, Query, Res},
     },
     math::{Affine2, Vec2, Vec4},
     ui::{ComputedNode, UiGlobalTransform},
@@ -14,16 +15,40 @@ use bevy::{
 use super::SurfaceUiMaterial;
 use crate::pixel_snap::PixelSnapSize;
 
+type SurfaceSnapChanged<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        Or<(
+            Added<PixelSnapSize>,
+            Changed<MaterialNode<SurfaceUiMaterial>>,
+            Changed<ComputedNode>,
+            Changed<UiGlobalTransform>,
+        )>,
+        bevy::ecs::query::With<PixelSnapSize>,
+    ),
+>;
+
+type SurfaceSnapTargets<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static MaterialNode<SurfaceUiMaterial>,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        &'static mut PixelSnapSize,
+    ),
+>;
+
 pub(super) fn prepare(
     materials: Res<Assets<SurfaceUiMaterial>>,
-    mut surfaces: Query<(
-        &MaterialNode<SurfaceUiMaterial>,
-        &ComputedNode,
-        &UiGlobalTransform,
-        &mut PixelSnapSize,
-    )>,
+    mut queries: ParamSet<(SurfaceSnapChanged, SurfaceSnapTargets)>,
 ) {
-    for (handle, node, transform, mut target) in &mut surfaces {
+    if !materials.is_changed() && queries.p0().is_empty() {
+        return;
+    }
+    for (handle, node, transform, mut target) in &mut queries.p1() {
         let size = materials.get(&handle.0).and_then(|material| {
             native_extent(material.parameters.source_rect, node.size(), **transform)
         });

@@ -542,20 +542,45 @@ fn reconcile(
         if *view.visual == next {
             continue;
         }
-        *view.node = header_node(&next);
-        *view.border = BorderColor::all(next.colors.border);
-        *view.camera = UiTargetCamera(next.camera);
-        commands
-            .entity(view.entity)
-            .insert((ChildOf(next.parent), AccessibleLabel(next.title.clone())));
+        let next_node = header_node(&next);
+        if *view.node != next_node {
+            *view.node = next_node;
+        }
+        let next_border = BorderColor::all(next.colors.border);
+        if *view.border != next_border {
+            *view.border = next_border;
+        }
+        let next_camera = UiTargetCamera(next.camera);
+        if *view.camera != next_camera {
+            *view.camera = next_camera;
+        }
+        if view.visual.parent != next.parent {
+            commands.entity(view.entity).insert(ChildOf(next.parent));
+        }
+        if view.visual.title != next.title {
+            commands
+                .entity(view.entity)
+                .insert(AccessibleLabel(next.title.clone()));
+        }
+        let next_backdrop = backdrop_node(&next);
+        let next_background = BackgroundColor(next.colors.background);
+        let next_foreground = TextColor(next.colors.foreground);
         for child in view.children {
             if let Ok(mut backdrop) = views.backdrops.get_mut(*child) {
-                *backdrop.node = backdrop_node(&next);
-                *backdrop.color = BackgroundColor(next.colors.background);
+                if *backdrop.node != next_backdrop {
+                    *backdrop.node = next_backdrop.clone();
+                }
+                if *backdrop.color != next_background {
+                    *backdrop.color = next_background;
+                }
             }
             if let Ok((mut text, mut color, mut font)) = views.labels.get_mut(*child) {
-                **text = next.title.clone();
-                *color = TextColor(next.colors.foreground);
+                if text.0 != next.title {
+                    **text = next.title.clone();
+                }
+                if *color != next_foreground {
+                    *color = next_foreground;
+                }
                 if *font != next.font {
                     *font = next.font.clone();
                 }

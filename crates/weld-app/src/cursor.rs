@@ -4,11 +4,14 @@ use anyhow::Result;
 use bevy::{
     app::{Plugin, PreUpdate},
     ecs::{
+        change_detection::DetectChanges,
         hierarchy::ChildOf,
+        lifecycle::RemovedComponents,
         message::{Message, MessageReader},
+        query::Changed,
         resource::Resource,
         schedule::{IntoScheduleConfigs, SystemSet},
-        system::{Query, Res, ResMut},
+        system::{Local, Query, Res, ResMut, SystemParam},
     },
     picking::{PickingSystems, hover::HoverMap, pointer::PointerId},
 };
@@ -130,15 +133,46 @@ pub(crate) fn take_cursor_update(
     tracker.take_changed(settings, resolved.appearance, resolved.override_client)
 }
 
+#[derive(SystemParam)]
+struct CursorHierarchyQueries<'w, 's> {
+    cursor_icons: Query<'w, 's, &'static CursorIcon>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    surfaces: Query<'w, 's, &'static SurfaceInputNode>,
+    changed_icons: Query<'w, 's, (), Changed<CursorIcon>>,
+    removed_icons: RemovedComponents<'w, 's, CursorIcon>,
+    changed_parents: Query<'w, 's, (), Changed<ChildOf>>,
+    changed_surfaces: Query<'w, 's, (), Changed<SurfaceInputNode>>,
+}
+
+impl CursorHierarchyQueries<'_, '_> {
+    fn any_changed(&mut self) -> bool {
+        let removed = self.removed_icons.read().next().is_some();
+        removed
+            || !self.changed_icons.is_empty()
+            || !self.changed_parents.is_empty()
+            || !self.changed_surfaces.is_empty()
+    }
+}
+
 fn resolve_hovered_cursor(
     hover_map: Res<HoverMap>,
-    cursor_icons: Query<&CursorIcon>,
-    parents: Query<&ChildOf>,
     mut requests: MessageReader<CursorRequest>,
     mut resolved: ResMut<ResolvedCursor>,
-    surfaces: Query<&SurfaceInputNode>,
     blocked: Res<LocalInputBlockedSurfaces>,
+    mut hierarchy: CursorHierarchyQueries,
+    mut had_request: Local<bool>,
 ) {
+    let request = requests.read().last();
+    let tree_changed = hierarchy.any_changed();
+    if request.is_none()
+        && !*had_request
+        && !hover_map.is_changed()
+        && !blocked.is_changed()
+        && !tree_changed
+    {
+        return;
+    }
+    *had_request = request.is_some();
     let blocked_content = hover_map
         .get(&PointerId::Mouse)
         .and_then(|hovered| {
@@ -146,7 +180,7 @@ fn resolve_hovered_cursor(
                 .iter()
                 .min_by(|left, right| left.1.depth.total_cmp(&right.1.depth))
         })
-        .and_then(|(entity, _)| surfaces.get(*entity).ok())
+        .and_then(|(entity, _)| hierarchy.surfaces.get(*entity).ok())
         .is_some_and(|node| blocked.0.contains(&node.surface));
     let hovered = hover_map
         .get(&PointerId::Mouse)
@@ -154,14 +188,13 @@ fn resolve_hovered_cursor(
             hovered
                 .iter()
                 .filter_map(|(entity, hit)| {
-                    inherited_cursor_icon(*entity, &cursor_icons, &parents)
+                    inherited_cursor_icon(*entity, &hierarchy.cursor_icons, &hierarchy.parents)
                         .map(|icon| (hit.depth, icon))
                 })
                 .min_by(|left, right| left.0.total_cmp(&right.0))
                 .map(|(_, icon)| CursorAppearance::Named(core_cursor_icon(icon)))
         })
         .unwrap_or_default();
-    let request = requests.read().last();
     let override_client = request.is_some() || blocked_content;
     let hovered = if blocked_content {
         CursorAppearance::Named(CoreCursorIcon::NotAllowed)

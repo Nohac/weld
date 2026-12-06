@@ -6,9 +6,10 @@ use bevy::{
         component::Component,
         entity::Entity,
         hierarchy::{ChildOf, Children},
-        query::{Has, Or, With},
+        lifecycle::RemovedComponents,
+        query::{Added, Changed, Has, Or, With},
         schedule::{IntoScheduleConfigs, SystemSet},
-        system::{Local, Query},
+        system::{Local, ParamSet, Query},
     },
     math::{Affine2, Vec2},
     ui::{CalculatedClip, ComputedNode, Node, UiGlobalTransform, UiSystems},
@@ -62,13 +63,35 @@ impl Plugin for PixelSnapPlugin {
     }
 }
 
-type SnappedClipNodes<'w, 's> =
-    Query<'w, 's, &'static mut CalculatedClip, Or<(With<PixelSnap>, With<PixelSnapPaint>)>>;
+type SnappedPaintNodes<'w, 's> = Query<
+    'w,
+    's,
+    (&'static ComputedNode, &'static mut UiGlobalTransform),
+    (
+        With<PixelSnapPaint>,
+        Or<(
+            Added<PixelSnapPaint>,
+            Changed<ComputedNode>,
+            Changed<UiGlobalTransform>,
+        )>,
+    ),
+>;
 
-fn snap_paint(
-    mut paints: Query<(&ComputedNode, &mut UiGlobalTransform), With<PixelSnapPaint>>,
-    mut clips: SnappedClipNodes,
-) {
+type SnappedClipNodes<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut CalculatedClip,
+    (
+        Or<(With<PixelSnap>, With<PixelSnapPaint>)>,
+        Or<(
+            Added<PixelSnap>,
+            Added<PixelSnapPaint>,
+            Changed<CalculatedClip>,
+        )>,
+    ),
+>;
+
+fn snap_paint(mut paints: SnappedPaintNodes, mut clips: SnappedClipNodes) {
     for (node, mut transform) in &mut paints {
         if let Some((minimum, maximum)) =
             aligned_bounds(**transform, -0.5 * node.size(), 0.5 * node.size())
@@ -80,16 +103,17 @@ fn snap_paint(
         }
     }
     for mut clip in &mut clips {
-        let next = aligned_clip(&clip);
-        if next != *clip {
-            *clip = next;
+        if clip_needs_alignment(&clip) {
+            align_clip_in_place(&mut clip);
         }
     }
 }
 
-pub(crate) fn aligned_clip(clip: &CalculatedClip) -> CalculatedClip {
-    let mut next = clip.clone();
-    if let CalculatedClip::Rects(rects) = &mut next {
+pub(crate) fn align_clip_in_place(clip: &mut CalculatedClip) {
+    if !clip_needs_alignment(clip) {
+        return;
+    }
+    if let CalculatedClip::Rects(rects) = clip {
         for rect in rects {
             if rect.world_to_clip_local.matrix2.determinant() == 0.0 {
                 continue;
@@ -102,7 +126,23 @@ pub(crate) fn aligned_clip(clip: &CalculatedClip) -> CalculatedClip {
             }
         }
     }
-    next
+}
+
+pub(crate) fn clip_needs_alignment(clip: &CalculatedClip) -> bool {
+    let CalculatedClip::Rects(rects) = clip else {
+        return false;
+    };
+    rects.iter().any(|rect| {
+        if rect.world_to_clip_local.matrix2.determinant() == 0.0 {
+            return false;
+        }
+        let inverse = rect.world_to_clip_local.inverse();
+        aligned_bounds(inverse, rect.rect.min, rect.rect.max).is_some_and(|(minimum, maximum)| {
+            let next_min = rect.world_to_clip_local.transform_point2(minimum);
+            let next_max = rect.world_to_clip_local.transform_point2(maximum);
+            next_min != rect.rect.min || next_max != rect.rect.max
+        })
+    })
 }
 
 fn aligned_bounds(transform: Affine2, minimum: Vec2, maximum: Vec2) -> Option<(Vec2, Vec2)> {
@@ -133,13 +173,32 @@ type SnapNodes<'w, 's> = Query<
     ),
 >;
 
+type SnapLayoutChanges<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        Added<PixelSnap>,
+        Changed<ComputedNode>,
+        Changed<UiGlobalTransform>,
+        Changed<PixelSnapSize>,
+        Changed<Children>,
+    )>,
+>;
+
 fn snap_nodes(
     marked: Query<Entity, With<PixelSnap>>,
     parents: Query<&ChildOf>,
     children: Query<&Children>,
-    mut nodes: SnapNodes,
+    mut queries: ParamSet<(SnapLayoutChanges, SnapNodes)>,
+    mut removed_sizes: RemovedComponents<PixelSnapSize>,
     mut pending: Local<Vec<(Entity, Affine2)>>,
 ) {
+    let removed = removed_sizes.read().next().is_some();
+    if !removed && queries.p0().is_empty() {
+        return;
+    }
+    let mut nodes = queries.p1();
     for root in &marked {
         if parents
             .iter_ancestors(root)
@@ -257,9 +316,15 @@ mod tests {
                 **app.world().get::<UiGlobalTransform>(child).expect("child"),
                 child_transform
             );
+            let mut expected_clip = clip.clone();
+            align_clip_in_place(&mut expected_clip);
+            assert!(
+                !clip_needs_alignment(&expected_clip),
+                "aligned clip must not require realignment on subsequent passes"
+            );
             assert_eq!(
                 app.world().get::<CalculatedClip>(paint),
-                Some(&aligned_clip(&clip))
+                Some(&expected_clip)
             );
         }
         assert!(aligned_bounds(Affine2::from_angle(0.5), -size, size).is_none());

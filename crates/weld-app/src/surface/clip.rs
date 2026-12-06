@@ -6,8 +6,9 @@ use bevy::{
         component::Component,
         entity::Entity,
         hierarchy::ChildOf,
-        query::With,
-        system::{Query, ResMut},
+        lifecycle::RemovedComponents,
+        query::{Added, Changed, Or, With},
+        system::{ParamSet, Query, ResMut},
     },
     math::{Vec2, Vec4},
     render::render_resource::ShaderType,
@@ -85,19 +86,48 @@ type SurfaceClipNodes<'w, 's> = Query<
     ),
 >;
 
+type ClipTriggerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        Added<RoundedSurfaceClip>,
+        Changed<ComputedNode>,
+        Changed<UiGlobalTransform>,
+        Changed<CalculatedClip>,
+        Changed<MaterialNode<SurfaceUiMaterial>>,
+        Changed<ChildOf>,
+    )>,
+>;
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct ClipRemovals<'w, 's> {
+    clips: RemovedComponents<'w, 's, RoundedSurfaceClip>,
+    parents: RemovedComponents<'w, 's, ChildOf>,
+}
+
+impl ClipRemovals<'_, '_> {
+    fn any(&mut self) -> bool {
+        self.clips.read().next().is_some() | self.parents.read().next().is_some()
+    }
+}
+
 pub(super) fn sync(
-    mut surfaces: SurfaceClipNodes,
+    mut queries: ParamSet<(ClipTriggerQuery, SurfaceClipNodes)>,
+    mut removals: ClipRemovals,
     parents: Query<&ChildOf>,
     clips: Query<(&ComputedNode, &UiGlobalTransform), With<RoundedSurfaceClip>>,
     mut materials: ResMut<Assets<SurfaceUiMaterial>>,
     mut selectors: ResMut<MaterialSelectorRegistry>,
 ) {
-    for (entity, handle, node, transform, clip) in &mut surfaces {
-        if let Some(mut clip) = clip {
-            let expected = crate::pixel_snap::aligned_clip(&clip);
-            if *clip != expected {
-                *clip = expected;
-            }
+    if !removals.any() && queries.p0().is_empty() {
+        return;
+    }
+    for (entity, handle, node, transform, clip) in &mut queries.p1() {
+        if let Some(mut clip) = clip
+            && crate::pixel_snap::clip_needs_alignment(&clip)
+        {
+            crate::pixel_snap::align_clip_in_place(&mut clip);
         }
         let mut ancestor = entity;
         let mut expected = ClipParameters::default();

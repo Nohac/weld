@@ -187,9 +187,12 @@ fn focus_under_pointer(
                 .get(*window)
                 .is_ok_and(|visibility| *visibility == WindowVisibility::Visible)
         });
-    picked.0 = target
+    let next_picked = target
         .and_then(|window| clients.mapped_client(window))
         .map(|client| client.surface());
+    if picked.0 != next_picked {
+        picked.0 = next_picked;
+    }
     let entered = *previous != target;
     *previous = target;
     let mut moved = false;
@@ -586,7 +589,22 @@ fn drive_pointer_interactions(
     mut commands: Commands,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let held_before = held_buttons.clone();
+    if sessions.is_empty() {
+        for input in button_inputs.read() {
+            match input.state {
+                ButtonState::Pressed => {
+                    held_buttons.insert(input.button);
+                }
+                ButtonState::Released => {
+                    held_buttons.remove(&input.button);
+                }
+            }
+        }
+        motions.clear();
+        return;
+    }
+    let had_button_inputs = !button_inputs.is_empty();
+    let held_before = had_button_inputs.then(|| held_buttons.clone());
     for input in button_inputs.read() {
         match input.state {
             ButtonState::Pressed => {
@@ -605,10 +623,11 @@ fn drive_pointer_interactions(
         return;
     }
 
+    let held_check = held_before.as_ref().unwrap_or(&held_buttons);
     let mut moved = false;
     for (window, session, control) in &sessions {
         let accepts_motion = match control {
-            PointerInteractionControl::Pointer(button) => held_before.contains(button),
+            PointerInteractionControl::Pointer(button) => held_check.contains(button),
             PointerInteractionControl::Protocol => true,
         };
         if !accepts_motion {

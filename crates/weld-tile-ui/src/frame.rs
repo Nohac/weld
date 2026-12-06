@@ -169,11 +169,26 @@ pub(super) fn reconcile(
         if *view.frame == next {
             continue;
         }
-        *view.node = frame_node(&next);
-        *view.border = BorderColor::all(next.colors.border);
-        *view.camera = UiTargetCamera(next.camera);
-        *view.z = GlobalZIndex(next.z);
-        *view.shadow = shadow(&next);
+        let next_node = frame_node(&next);
+        if *view.node != next_node {
+            *view.node = next_node;
+        }
+        let next_border = BorderColor::all(next.colors.border);
+        if *view.border != next_border {
+            *view.border = next_border;
+        }
+        let next_camera = UiTargetCamera(next.camera);
+        if *view.camera != next_camera {
+            *view.camera = next_camera;
+        }
+        let next_z = GlobalZIndex(next.z);
+        if *view.z != next_z {
+            *view.z = next_z;
+        }
+        let next_shadow = shadow(&next);
+        if *view.shadow != next_shadow {
+            *view.shadow = next_shadow;
+        }
         *view.frame = next;
         redraw.write(RequestRedraw);
     }

@@ -326,25 +326,31 @@ fn union(rectangles: impl Iterator<Item = Rect>) -> Rect {
 
 fn focus_order(node: &Node, history: impl IntoIterator<Item = u64>) -> Vec<u64> {
     let children: Vec<_> = node.nodes.iter().chain(&node.floating_nodes).collect();
-    let mut order = Vec::new();
+    if children.is_empty() {
+        return Vec::new();
+    }
+    let mut owner_by_id = std::collections::HashMap::new();
+    for child in &children {
+        index_subtree(child, child.id, &mut owner_by_id);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(children.len());
+    let mut order = Vec::with_capacity(children.len());
     for id in history
         .into_iter()
         .chain(children.iter().map(|node| node.id))
     {
-        if let Some(child) = children.iter().find(|child| contains(child, id))
-            && !order.contains(&child.id)
+        if let Some(&child_id) = owner_by_id.get(&id)
+            && seen.insert(child_id)
         {
-            order.push(child.id);
+            order.push(child_id);
         }
     }
     order
 }
 
-fn contains(node: &Node, id: u64) -> bool {
-    node.id == id
-        || node
-            .nodes
-            .iter()
-            .chain(&node.floating_nodes)
-            .any(|child| contains(child, id))
+fn index_subtree(node: &Node, owner: u64, map: &mut std::collections::HashMap<u64, u64>) {
+    map.insert(node.id, owner);
+    for child in node.nodes.iter().chain(&node.floating_nodes) {
+        index_subtree(child, owner, map);
+    }
 }

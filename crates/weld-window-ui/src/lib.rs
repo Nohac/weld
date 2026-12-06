@@ -1,6 +1,6 @@
 //! Reusable, unstyled Bevy UI presentation for managed windows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const PROFILE_TARGET: &str = "weld_profile";
 
@@ -21,7 +21,7 @@ use bevy::{
         hierarchy::ChildOf,
         query::{Has, Or, With, Without},
         schedule::IntoScheduleConfigs,
-        system::{Commands, Query, Res, SystemParam},
+        system::{Commands, Local, Query, Res, SystemParam},
     },
     math::Vec2,
     prelude::{BoxShadow, Display, GlobalZIndex, Node, UiTargetCamera, ZIndex, px},
@@ -644,6 +644,13 @@ type PopupProjectionRoots<'w, 's> = Query<
     With<popup::PopupPresentation>,
 >;
 
+#[derive(Default)]
+struct PopupProjectionScratch {
+    window_roots_by_key: HashMap<(Entity, Entity), (Entity, WindowGeometryAnchor)>,
+    window_roots_by_window: HashMap<Entity, Vec<(Entity, Entity, WindowGeometryAnchor)>>,
+    existing_roots: HashSet<(Entity, Entity)>,
+}
+
 fn reconcile_popup_projections(
     mut commands: Commands,
     popups: Query<(Entity, &ClientSurface, &ClientPopup, Option<&MappedSurface>)>,
@@ -654,37 +661,58 @@ fn reconcile_popup_projections(
     >,
     window_roots: Query<(Entity, &WindowProjection, &WindowGeometryAnchor)>,
     mut roots: PopupProjectionRoots,
+    mut scratch: Local<PopupProjectionScratch>,
 ) {
+    if popups.is_empty() && roots.is_empty() {
+        return;
+    }
+    let PopupProjectionScratch {
+        window_roots_by_key,
+        window_roots_by_window,
+        existing_roots,
+    } = &mut *scratch;
+    window_roots_by_key.clear();
+    for entries in window_roots_by_window.values_mut() {
+        entries.clear();
+    }
+    for (window_root, projection, anchor) in &window_roots {
+        window_roots_by_key.insert(
+            (projection.window(), projection.output()),
+            (window_root, *anchor),
+        );
+        window_roots_by_window
+            .entry(projection.window())
+            .or_default()
+            .push((window_root, projection.output(), *anchor));
+    }
+    existing_roots.clear();
+
     for (root, projection, mut node, mut z_index, parent) in &mut roots {
         let Ok((_, _, popup, Some(mapped))) = popups.get(projection.source) else {
             commands.entity(root).despawn();
             continue;
         };
-        let Some((window_root, _, anchor)) = window_roots.iter().find(|(_, window, _)| {
-            window.window() == projection.window && window.output() == projection.output
-        }) else {
+        let Some(&(window_root, anchor)) =
+            window_roots_by_key.get(&(projection.window, projection.output))
+        else {
             commands.entity(root).despawn();
             continue;
         };
-        let visible = windows.get(projection.window).ok().is_some_and(
-            |(visibility, presentation_override)| {
-                *visibility == WindowVisibility::Visible
-                    && clients.mapped_client(projection.window).is_some()
-                    && presentation_override.is_none()
-            },
-        );
-        if windows
-            .get(projection.window)
-            .ok()
-            .is_some_and(|(_, presentation_override)| presentation_override.is_some())
-        {
+        let window_state = windows.get(projection.window).ok();
+        if window_state.is_some_and(|(_, presentation_override)| presentation_override.is_some()) {
             commands.entity(root).despawn();
             continue;
         }
+        let visible = window_state.is_some_and(|(visibility, presentation_override)| {
+            *visibility == WindowVisibility::Visible
+                && clients.mapped_client(projection.window).is_some()
+                && presentation_override.is_none()
+        });
+        existing_roots.insert((projection.source, projection.output));
         if parent.is_none_or(|parent| parent.parent() != window_root) {
             commands.entity(root).try_insert(ChildOf(window_root));
         }
-        let expected = popup_node(popup_position(*popup, *mapped, *anchor), visible);
+        let expected = popup_node(popup_position(*popup, *mapped, anchor), visible);
         if *node != expected {
             *node = expected;
         }
@@ -707,13 +735,11 @@ fn reconcile_popup_projections(
         {
             continue;
         }
-        for (window_root, projection, anchor) in window_roots
-            .iter()
-            .filter(|(_, projection, _)| projection.window() == window)
-        {
-            if roots.iter().any(|(_, existing, _, _, _)| {
-                existing.source == source && existing.output == projection.output()
-            }) {
+        let Some(target_roots) = window_roots_by_window.get(&window) else {
+            continue;
+        };
+        for &(window_root, output, anchor) in target_roots {
+            if !existing_roots.insert((source, output)) {
                 continue;
             }
             commands
@@ -725,12 +751,12 @@ fn reconcile_popup_projections(
                     PopupProjection {
                         source,
                         window,
-                        output: projection.output(),
+                        output,
                     },
                     popup::PopupPresentation,
                     ChildOf(window_root),
                     ZIndex(popup.stack_index),
-                    popup_node(popup_position(*popup, *mapped, *anchor), true),
+                    popup_node(popup_position(*popup, *mapped, anchor), true),
                 ));
         }
     }

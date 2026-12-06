@@ -10,7 +10,7 @@ use crate::{
 use bevy::{
     app::{App, Plugin, PostUpdate, PreUpdate},
     ecs::{
-        change_detection::{DetectChanges, Ref},
+        change_detection::DetectChanges,
         entity::Entity,
         lifecycle::RemovedComponents,
         message::MessageReader,
@@ -105,12 +105,20 @@ fn act(
 #[derive(QueryData)]
 struct SwitcherWindow {
     entity: Entity,
-    occupant: Ref<'static, WindowOccupant>,
-    visibility: Ref<'static, WindowVisibility>,
-    outputs: Ref<'static, WindowOutputIntersections>,
-    fullscreen: Option<Ref<'static, WindowFullscreen>>,
-    occluded: Option<Ref<'static, FullscreenOccluded>>,
+    occupant: &'static WindowOccupant,
+    visibility: &'static WindowVisibility,
+    outputs: &'static WindowOutputIntersections,
+    fullscreen: Option<&'static WindowFullscreen>,
+    occluded: Option<&'static FullscreenOccluded>,
 }
+
+type WindowChanged = Or<(
+    Changed<WindowOccupant>,
+    Changed<WindowVisibility>,
+    Changed<WindowOutputIntersections>,
+    Changed<WindowFullscreen>,
+    Changed<FullscreenOccluded>,
+)>;
 
 type ClientChanged = Or<(
     Changed<ClientToplevel>,
@@ -122,6 +130,7 @@ type AdmissionChanged = Or<(Changed<WindowManagementHold>, Changed<ManagedWindow
 
 #[derive(SystemParam)]
 struct InventoryChanges<'w, 's> {
+    windows: Query<'w, 's, (), (AdmittedWindow, WindowChanged)>,
     clients: Query<'w, 's, (), ClientChanged>,
     outputs: Query<'w, 's, (), Changed<WeldOutput>>,
     admission: Query<'w, 's, (), AdmissionChanged>,
@@ -148,6 +157,7 @@ impl InventoryChanges<'_, '_> {
             + self.outputs_removed.read().count()
             + self.clients_removed.read().count();
         removed != 0
+            || !self.windows.is_empty()
             || !self.clients.is_empty()
             || !self.outputs.is_empty()
             || !self.admission.is_empty()
@@ -163,17 +173,7 @@ fn publish(
     mut published: ResMut<DesktopWindows>,
 ) {
     let changed = changes.changed();
-    if !published.is_added()
-        && !focus.is_changed()
-        && !changed
-        && !windows.iter().any(|w| {
-            w.occupant.is_changed()
-                || w.visibility.is_changed()
-                || w.outputs.is_changed()
-                || w.fullscreen.is_some_and(|v| v.is_changed())
-                || w.occluded.is_some_and(|v| v.is_changed())
-        })
-    {
+    if !published.is_added() && !focus.is_changed() && !changed {
         return;
     }
     published.publish(

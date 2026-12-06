@@ -21,7 +21,7 @@ use bevy::{
         query::{QueryState, With, Without},
         resource::Resource,
         schedule::{IntoScheduleConfigs, SystemSet},
-        system::{Query, ResMut, SystemParam},
+        system::{Local, Query, ResMut, SystemParam},
         world::World,
     },
     image::Image,
@@ -1625,12 +1625,22 @@ type SurfaceInputNodeQuery<'world, 'state> = Query<
 struct SyncSurfaceNodesParams<'w, 's> {
     commands: bevy::ecs::system::Commands<'w, 's>,
     materials: ResMut<'w, Assets<SurfaceUiMaterial>>,
-    surfaces: Query<'w, 's, (&'static ClientSurface, &'static SurfaceContent)>,
+    surfaces: Query<'w, 's, &'static SurfaceContent>,
     nodes: SurfaceNodeQuery<'w, 's>,
     overlay_nodes: SurfaceOverlayNodeQuery<'w, 's>,
     input_nodes: SurfaceInputNodeQuery<'w, 's>,
     registry: bevy::ecs::system::Res<'w, SurfaceRegistry>,
     selector_registry: ResMut<'w, MaterialSelectorRegistry>,
+    scratch: Local<'s, SyncSurfaceNodesScratch>,
+}
+
+#[derive(Default)]
+struct SyncSurfaceNodesScratch {
+    reusable_overlays: HashMap<SurfaceLayerId, Entity>,
+    ordered: Vec<Entity>,
+    tracked_overlays: Vec<(SurfaceLayerId, Entity)>,
+    reusable_inputs: HashMap<SurfaceInputNodeKey, Entity>,
+    tracked_inputs: Vec<(SurfaceInputNodeKey, Entity)>,
 }
 
 fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
@@ -1643,6 +1653,7 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
         mut input_nodes,
         registry,
         mut selector_registry,
+        mut scratch,
     } = params;
     for (
         entity,
@@ -1655,10 +1666,16 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
         existing_children,
     ) in &mut nodes
     {
-        let content = surfaces.iter().find_map(|(surface, content)| {
-            (surface.surface == surface_node.surface).then_some(content)
-        });
-        let Some(content) = content else {
+        let resolved = registry
+            .entries
+            .get(&surface_node.surface)
+            .and_then(|entry| {
+                surfaces
+                    .get(entry.entity)
+                    .ok()
+                    .map(|content| (entry, content))
+            });
+        let Some((entry, content)) = resolved else {
             if node.display != Display::None {
                 node.display = Display::None;
                 node.width = Val::Auto;
@@ -1693,9 +1710,6 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
                 (content.window_geometry.view, content.window_geometry.origin)
             }
         };
-        let Some(entry) = registry.entries.get(&surface_node.surface) else {
-            continue;
-        };
         let Some(root_buffer) = entry.buffers.get(&content.root.layer) else {
             continue;
         };
@@ -1726,18 +1740,28 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
             );
         }
 
-        let mut reusable = existing_overlays
-            .map(|overlays| overlays.0.iter().copied().collect::<HashMap<_, _>>())
-            .unwrap_or_default();
-        let mut ordered = Vec::with_capacity(content.overlays.len());
-        let mut tracked = Vec::with_capacity(content.overlays.len());
+        let SyncSurfaceNodesScratch {
+            reusable_overlays,
+            ordered,
+            tracked_overlays,
+            reusable_inputs,
+            tracked_inputs,
+        } = &mut *scratch;
+        reusable_overlays.clear();
+        if let Some(overlays) = existing_overlays {
+            reusable_overlays.extend(overlays.0.iter().copied());
+        }
+        ordered.clear();
+        tracked_overlays.clear();
         for overlay in &content.overlays {
             let Some(overlay_buffer) = entry.buffers.get(&overlay.layer) else {
                 continue;
             };
             let expected_material = surface_material(overlay, overlay.view, overlay_buffer);
             let expected_node = overlay_node(overlay, coordinate_origin);
-            let overlay_entity = if let Some(overlay_entity) = reusable.remove(&overlay.layer) {
+            let overlay_entity = if let Some(overlay_entity) =
+                reusable_overlays.remove(&overlay.layer)
+            {
                 if let Ok((mut material_node, mut node)) = overlay_nodes.get_mut(overlay_entity) {
                     update_surface_material(
                         &mut materials,
@@ -1773,24 +1797,20 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
                     .id()
             };
             ordered.push(overlay_entity);
-            tracked.push((overlay.layer, overlay_entity));
+            tracked_overlays.push((overlay.layer, overlay_entity));
         }
-        for overlay in reusable.into_values() {
+        for (_, overlay) in reusable_overlays.drain() {
             if let Ok((mut material_node, _)) = overlay_nodes.get_mut(overlay) {
                 clear_surface_material(&mut materials, &mut selector_registry, &mut material_node);
             }
             commands.entity(overlay).despawn();
         }
 
-        let mut reusable_inputs = existing_inputs
-            .map(|inputs| inputs.0.iter().copied().collect::<HashMap<_, _>>())
-            .unwrap_or_default();
-        let input_capacity = content
-            .inputs
-            .iter()
-            .map(|input| input.regions.len())
-            .sum::<usize>();
-        let mut tracked_inputs = Vec::with_capacity(input_capacity);
+        reusable_inputs.clear();
+        if let Some(inputs) = existing_inputs {
+            reusable_inputs.extend(inputs.0.iter().copied());
+        }
+        tracked_inputs.clear();
         for input in content.inputs.iter().filter(|_| !passive) {
             for (region, rectangle) in input.regions.iter().enumerate() {
                 let key = SurfaceInputNodeKey {
@@ -1830,21 +1850,23 @@ fn sync_surface_nodes(params: SyncSurfaceNodesParams) {
                 tracked_inputs.push((key, input_entity));
             }
         }
-        for input in reusable_inputs.into_values() {
+        for (_, input) in reusable_inputs.drain() {
             commands.entity(input).despawn();
         }
         if existing_children
             .is_none_or(|children| !children.iter().copied().eq(ordered.iter().copied()))
         {
-            commands.entity(entity).replace_children(&ordered);
+            commands.entity(entity).replace_children(ordered);
         }
-        if existing_overlays.map(|nodes| &nodes.0) != Some(&tracked) {
-            commands.entity(entity).insert(SurfaceOverlayNodes(tracked));
-        }
-        if existing_inputs.map(|nodes| &nodes.0) != Some(&tracked_inputs) {
+        if existing_overlays.map(|nodes| nodes.0.as_slice()) != Some(tracked_overlays.as_slice()) {
             commands
                 .entity(entity)
-                .insert(SurfaceInputNodes(tracked_inputs));
+                .insert(SurfaceOverlayNodes(tracked_overlays.clone()));
+        }
+        if existing_inputs.map(|nodes| nodes.0.as_slice()) != Some(tracked_inputs.as_slice()) {
+            commands
+                .entity(entity)
+                .insert(SurfaceInputNodes(tracked_inputs.clone()));
         }
     }
 }
@@ -1982,8 +2004,8 @@ const fn encoding_flag(encoding: SurfaceImageEncoding) -> u32 {
 }
 
 fn update_surface_material(
-    materials: &mut Assets<SurfaceUiMaterial>,
-    selectors: &mut MaterialSelectorRegistry,
+    materials: &mut ResMut<'_, Assets<SurfaceUiMaterial>>,
+    selectors: &mut ResMut<'_, MaterialSelectorRegistry>,
     node: &mut Mut<'_, MaterialNode<SurfaceUiMaterial>>,
     mut expected: SurfaceUiMaterial,
     surface: SurfaceId,
@@ -2021,8 +2043,8 @@ fn update_surface_material(
 }
 
 fn clear_surface_material(
-    materials: &mut Assets<SurfaceUiMaterial>,
-    selectors: &mut MaterialSelectorRegistry,
+    materials: &mut ResMut<'_, Assets<SurfaceUiMaterial>>,
+    selectors: &mut ResMut<'_, MaterialSelectorRegistry>,
     node: &mut Mut<'_, MaterialNode<SurfaceUiMaterial>>,
 ) {
     if node.0 != Handle::default() {

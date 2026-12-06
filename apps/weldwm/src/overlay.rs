@@ -3,11 +3,10 @@
 use bevy::{
     app::{App, Plugin, Update},
     ecs::{
-        change_detection::{DetectChanges, Ref},
         component::Component,
         entity::Entity,
         message::{Message, MessageReader},
-        query::With,
+        query::{Changed, Or, With},
         resource::Resource,
         system::{Commands, Query, ResMut},
     },
@@ -68,11 +67,25 @@ struct OutputTopologySnapshot {
 type OutputTopologyQueryItem<'world> = (
     &'world WeldOutput,
     &'world OutputInfo,
-    Ref<'world, OutputGeometry>,
-    Ref<'world, OutputPlacement>,
-    Ref<'world, OutputPosition>,
+    &'world OutputGeometry,
+    &'world OutputPlacement,
+    &'world OutputPosition,
     Option<&'world PrimaryOutput>,
 );
+
+type OutputTopologyChanges<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<WeldOutput>,
+        Or<(
+            Changed<OutputGeometry>,
+            Changed<OutputPlacement>,
+            Changed<OutputPosition>,
+        )>,
+    ),
+>;
 
 fn update_output_topology_overlay(
     mut commands: Commands,
@@ -80,6 +93,7 @@ fn update_output_topology_overlay(
     mut state: ResMut<OutputTopologyOverlayState>,
     roots: Query<Entity, With<OutputTopologyOverlay>>,
     outputs: Query<OutputTopologyQueryItem<'_>>,
+    changed_outputs: OutputTopologyChanges,
     primary_camera: Query<&OutputCompositionCamera, With<PrimaryOutput>>,
 ) {
     let toggles = actions.read().count();
@@ -87,11 +101,9 @@ fn update_output_topology_overlay(
         state.visible = !state.visible;
         state.dirty = true;
     }
-    state.dirty |= outputs
-        .iter()
-        .any(|(_, _, geometry, placement, position, _)| {
-            geometry.is_changed() || placement.is_changed() || position.is_changed()
-        });
+    if !changed_outputs.is_empty() {
+        state.dirty = true;
+    }
     if !state.dirty {
         return;
     }

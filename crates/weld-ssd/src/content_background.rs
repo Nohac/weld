@@ -54,14 +54,48 @@ type ContentNodes<'w, 's> = Query<
     With<FrameContent>,
 >;
 
+type ContentBackgroundTriggers<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        Or<(With<FrameContent>, With<SurfaceNode>)>,
+        Or<(
+            Added<FrameContent>,
+            Added<SurfaceNode>,
+            Changed<ComputedNode>,
+            Changed<UiGlobalTransform>,
+            Changed<Children>,
+            Changed<Node>,
+        )>,
+    ),
+>;
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct ContentBackgroundChanges<'w, 's> {
+    triggers: ContentBackgroundTriggers<'w, 's>,
+    removed_surfaces: RemovedComponents<'w, 's, SurfaceNode>,
+}
+
+impl ContentBackgroundChanges<'_, '_> {
+    fn any_changed(&mut self) -> bool {
+        self.removed_surfaces.read().next().is_some() || !self.triggers.is_empty()
+    }
+}
+
 fn sync(
     mut commands: Commands,
     settings: Res<SsdSettings>,
+    mut changes: ContentBackgroundChanges,
     mut materials: ResMut<Assets<ContentBackground>>,
     mut contents: ContentNodes,
     surfaces: Query<(&ComputedNode, &UiGlobalTransform, &Node), With<SurfaceNode>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    let layout_changed = changes.any_changed();
+    if !settings.is_changed() && !layout_changed {
+        return;
+    }
     let mut changed = false;
     for (entity, frame, transform, children, handle) in &mut contents {
         let covered = children.iter().find_map(|child| {

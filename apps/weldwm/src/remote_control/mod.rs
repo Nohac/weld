@@ -19,7 +19,7 @@ use weld_app::{
     input::{LocalInputBlockedSurfaces, ShellCommand, ShellCommands},
     surface::{
         ClientPopup, ClientSurface, ClientToplevel, MappedSurface, SurfaceAction,
-        SurfaceActionQueue,
+        SurfaceActionQueue, SurfaceId,
     },
 };
 use weld_client::{ClientSourceId, ComposedBuffer, ToplevelLayout};
@@ -581,18 +581,27 @@ fn block_local_input(
     mut blocked: ResMut<LocalInputBlockedSurfaces>,
     windows: Query<(&ControlledWindow, Has<WindowLocalInputBlocked>)>,
     popups: Query<(&ClientSurface, &ClientPopup)>,
+    mut next: Local<HashSet<SurfaceId>>,
 ) {
-    blocked.0.clear();
-    blocked.0.extend(
+    if windows.is_empty() && blocked.0.is_empty() {
+        return;
+    }
+    next.clear();
+    next.extend(
         windows
             .iter()
             .filter(|(_, blocked)| *blocked)
             .map(|(window, _)| window.0.surface()),
     );
-    for (surface, popup) in &popups {
-        if blocked.0.contains(&popup.owner) {
-            blocked.0.insert(surface.surface);
+    if !next.is_empty() {
+        for (surface, popup) in &popups {
+            if next.contains(&popup.owner) {
+                next.insert(surface.surface);
+            }
         }
+    }
+    if blocked.0 != *next {
+        blocked.0.clone_from(&next);
     }
 }
 

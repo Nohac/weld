@@ -181,7 +181,13 @@ fn prepare(
     focused: Res<FocusedWorkspace>,
     workspaces: Query<&Workspace>,
 ) {
-    launches.0.retain(|_, policy| !policy.lifetime.is_retired());
+    if launches
+        .0
+        .values()
+        .any(|policy| policy.lifetime.is_retired())
+    {
+        launches.0.retain(|_, policy| !policy.lifetime.is_retired());
+    }
     let Ok(requests) = requests.0.lock() else {
         return;
     };
@@ -261,8 +267,12 @@ fn admit(
     clients: WindowClientResolver,
     metadata: Query<&ClientWindowMetadata>,
     windows: LaunchWindows,
+    existing_launches: Query<(), With<WindowLaunch>>,
     mut commands: Commands,
 ) {
+    if launches.0.is_empty() && existing_launches.is_empty() {
+        return;
+    }
     for (window, previous, persistent, preferences) in &windows {
         let Some(client) = clients.client_entity(window) else {
             continue;

@@ -318,7 +318,9 @@ fn reconcile(
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let mut active = Vec::new();
+    let mut any_occluded = false;
     for mut window in &mut windows {
+        any_occluded |= window.occluded.is_some();
         let Some(state) = window.fullscreen else {
             continue;
         };
@@ -349,6 +351,10 @@ fn reconcile(
             window.z.0 = 0;
         }
         active.push((window.output.0, window.entity, state.mode));
+    }
+    if active.is_empty() && !any_occluded && outputs.iter().all(|(_, _, _, owned)| owned.is_none())
+    {
+        return;
     }
     // Workspace/output transfers can bring two retained claims together.
     // Prefer the selected application, then use stable entity order.

@@ -5,6 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use bevy::{
     app::{App, PreUpdate},
     ecs::{
+        change_detection::DetectChanges,
         resource::Resource,
         schedule::IntoScheduleConfigs,
         system::{Query, Res, ResMut, SystemParam},
@@ -79,16 +80,33 @@ pub(crate) fn take_input_effects(world: &mut World) -> Vec<ClientPointerRouteUpd
         .unwrap_or_default()
 }
 
+#[derive(SystemParam)]
+struct InputPickingQueries<'w, 's> {
+    pointers: Query<
+        'w,
+        's,
+        (
+            &'static PointerId,
+            &'static PointerInteraction,
+            &'static PointerLocation,
+        ),
+    >,
+    picked_nodes: Query<
+        'w,
+        's,
+        (
+            &'static SurfaceInputNode,
+            &'static ComputedNode,
+            &'static UiGlobalTransform,
+            &'static ComputedUiTargetCamera,
+        ),
+    >,
+    cameras: Query<'w, 's, &'static RendersOutput>,
+    output_positions: Query<'w, 's, &'static OutputPosition>,
+}
+
 fn resolve_input_effects(
-    pointers: Query<(&PointerId, &PointerInteraction, &PointerLocation)>,
-    picked_nodes: Query<(
-        &SurfaceInputNode,
-        &ComputedNode,
-        &UiGlobalTransform,
-        &ComputedUiTargetCamera,
-    )>,
-    cameras: Query<&RendersOutput>,
-    output_positions: Query<&OutputPosition>,
+    picking: InputPickingQueries,
     update_time: Res<InputUpdateTime>,
     resources: InputRoutingResources,
     blocked: Res<LocalInputBlockedSurfaces>,
@@ -107,18 +125,27 @@ fn resolve_input_effects(
             .0
             .iter()
             .any(|event| matches!(event.event, RawSeatEventKind::PointerButton { .. }));
-    replay_input_batch(&mut routing, pending.0.drain(..));
-    retirements
-        .0
-        .extend(blocked.0.difference(&routing.blocked).map(|surface| {
-            weld_client::ClientInputRetirement {
-                surface: *surface,
-                time: update_time.0,
-            }
-        }));
-    routing.blocked.clone_from(&blocked.0);
+    if !pending.0.is_empty() {
+        replay_input_batch(&mut routing, pending.0.drain(..));
+    }
+    if blocked.is_changed() {
+        retirements
+            .0
+            .extend(blocked.0.difference(&routing.blocked).map(|surface| {
+                weld_client::ClientInputRetirement {
+                    surface: *surface,
+                    time: update_time.0,
+                }
+            }));
+        routing.blocked.clone_from(&blocked.0);
+    }
     if trace_button {
-        let picked = picked_pointer_target(&pointers, &picked_nodes, &cameras, &output_positions);
+        let picked = picked_pointer_target(
+            &picking.pointers,
+            &picking.picked_nodes,
+            &picking.cameras,
+            &picking.output_positions,
+        );
         tracing::debug!(
             target: "weld_input_diag",
             time = update_time.0, ?picked,
@@ -141,11 +168,19 @@ fn resolve_input_effects(
     if blocked_grab {
         routing.pressed_buttons.clear();
     }
-    let picked = picked_pointer_target(&pointers, &picked_nodes, &cameras, &output_positions);
-    published_target.0 = routing
+    let picked = picked_pointer_target(
+        &picking.pointers,
+        &picking.picked_nodes,
+        &picking.cameras,
+        &picking.output_positions,
+    );
+    let next_published = routing
         .pointer
         .host_position
         .and_then(|_| picked.map(|picked| picked.entity));
+    if published_target.0 != next_published {
+        published_target.0 = next_published;
+    }
     let target = picked
         .and_then(|picked| picked.surface)
         .filter(|route| !blocked.0.contains(&route.surface));
@@ -388,6 +423,39 @@ mod tests {
                 12,
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn unchanged_pointer_routing_does_not_mark_published_target_dirty() {
+        let mut world = World::new();
+        world.init_resource::<InputUpdateTime>();
+        world.init_resource::<PendingSeatInput>();
+        world.init_resource::<InputEffects>();
+        world.init_resource::<PointerRoutingState>();
+        world.init_resource::<PublishedPointerTarget>();
+        world.init_resource::<InputRetirements>();
+        world.init_resource::<LocalInputBlockedSurfaces>();
+
+        let mut schedule = bevy::ecs::schedule::Schedule::default();
+        schedule.add_systems(resolve_input_effects);
+        schedule.run(&mut world);
+        world.clear_trackers();
+
+        schedule.run(&mut world);
+        assert!(
+            !world
+                .get_resource_ref::<PublishedPointerTarget>()
+                .expect("published target")
+                .is_changed(),
+            "unchanged pointer routing must not bump PublishedPointerTarget change tick"
+        );
+        assert!(
+            !world
+                .get_resource_ref::<PendingSeatInput>()
+                .expect("pending input")
+                .is_changed(),
+            "empty pending input must not bump PendingSeatInput change tick"
         );
     }
 }

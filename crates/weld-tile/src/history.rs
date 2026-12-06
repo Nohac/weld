@@ -19,9 +19,14 @@ pub struct TileFocusHistory(Vec<Entity>);
 impl TileFocusHistory {
     /// Last-selected direct child, falling back to insertion order.
     pub fn active_child(&self, container: &crate::TileContainer) -> Option<Entity> {
+        let mut children = container.children();
+        let (first, _) = children.next()?;
+        if children.next().is_none() {
+            return Some(first);
+        }
         self.recent()
             .find(|node| container.children().any(|(child, _)| child == *node))
-            .or_else(|| container.children().next().map(|(child, _)| child))
+            .or(Some(first))
     }
     pub fn recent(&self) -> impl Iterator<Item = Entity> + '_ {
         self.0.iter().copied()

@@ -216,6 +216,9 @@ fn project_raw_input(
     mut captured_target: ResMut<CapturedPointerTarget>,
     mut messages: ProjectionMessages,
 ) {
+    if ingress.0.is_empty() {
+        return;
+    }
     while let Some(raw_event) = ingress.0.pop_front() {
         match &raw_event.event {
             RawSeatEventKind::PointerMotion { position, .. } => {
