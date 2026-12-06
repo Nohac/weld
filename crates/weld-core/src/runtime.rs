@@ -399,7 +399,7 @@ impl FrameState {
 
     pub(crate) fn composition_timeout(&self, now: Instant) -> Duration {
         if !self.work_pending() {
-            return self.frame_interval;
+            return MAINTENANCE_INTERVAL;
         }
         self.next_composition
             .map(|deadline| deadline.saturating_duration_since(now))
@@ -614,6 +614,6 @@ mod frame_state_tests {
         state.physical_frame_retired();
 
         assert!(!state.work_pending());
-        assert_eq!(state.composition_timeout(now), interval);
+        assert_eq!(state.composition_timeout(now), super::MAINTENANCE_INTERVAL);
     }
 }

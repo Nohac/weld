@@ -1,14 +1,16 @@
 //! Per-surface callback ownership. Native presentation and adapter presentation
 //! are separate consumers; neither path completes a GPU buffer-use lease.
 
-use super::{ServerState, surface_tree::collect_surfaces};
+use super::ServerState;
 use crate::surface::SurfaceId;
 use smithay::{
     reexports::wayland_server::{
         Resource,
         protocol::{wl_callback::WlCallback, wl_surface::WlSurface},
     },
-    wayland::compositor::{SurfaceAttributes, with_states},
+    wayland::compositor::{
+        SurfaceAttributes, TraversalAction, with_states, with_surface_tree_upward,
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -160,26 +162,33 @@ impl SurfaceCallbacks {
 }
 
 pub(super) fn take_callbacks(root: SurfaceId, surface: &WlSurface) -> Vec<SurfaceCallbacks> {
-    collect_surfaces(surface)
-        .into_iter()
-        .filter(Resource::is_alive)
-        .filter_map(|surface| {
-            let callbacks = with_states(&surface, |states| {
-                std::mem::take(
-                    &mut states
-                        .cached_state
-                        .get::<SurfaceAttributes>()
-                        .current()
-                        .frame_callbacks,
-                )
-            });
-            (!callbacks.is_empty()).then_some(SurfaceCallbacks {
-                root,
-                surface,
-                callbacks,
-            })
-        })
-        .collect()
+    let mut taken = Vec::new();
+    with_surface_tree_upward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |surface, states, _| {
+            if !surface.is_alive() {
+                return;
+            }
+            let callbacks = std::mem::take(
+                &mut states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .frame_callbacks,
+            );
+            if !callbacks.is_empty() {
+                taken.push(SurfaceCallbacks {
+                    root,
+                    surface: surface.clone(),
+                    callbacks,
+                });
+            }
+        },
+        |_, _, _| true,
+    );
+    taken
 }
 
 impl ServerState {
@@ -269,18 +278,22 @@ impl ServerState {
                 *groups = remaining;
             }
         } else if !was_native && native {
+            let mut restored = false;
             if let Some(groups) = self.independent_callbacks.remove(&surface) {
                 // Prepend oldest callbacks per actual wl_surface, not just root.
                 for group in groups.into_iter().rev() {
+                    restored |= !group.callbacks.is_empty();
                     group.restore();
                 }
             }
             self.presentation_requested = true;
             // Current (not yet staged) callbacks need native composition too.
             let pending = self
-                .mapped_frame_roots()
-                .find(|(id, _)| *id == surface)
-                .is_some_and(|(id, root)| self.root_has_callbacks(id, &root));
+                .mapped_frame_root(surface)
+                .is_some_and(|root| self.root_has_callbacks(surface, &root));
+            if restored || pending {
+                self.dirty_callback_roots.insert(surface);
+            }
             if pending {
                 self.presentation_claims.local_handoffs.insert(surface);
             }
@@ -310,22 +323,39 @@ impl ServerState {
     }
 
     fn root_has_callbacks(&self, id: SurfaceId, root: &WlSurface) -> bool {
-        self.independent_callbacks
+        if self
+            .independent_callbacks
             .get(&id)
             .is_some_and(|groups| !groups.is_empty())
-            || collect_surfaces(root)
-                .into_iter()
-                .filter(Resource::is_alive)
-                .any(|surface| {
-                    with_states(&surface, |states| {
+        {
+            return true;
+        }
+        let found = std::cell::Cell::new(false);
+        with_surface_tree_upward(
+            root,
+            (),
+            |_, _, _| {
+                if found.get() {
+                    TraversalAction::SkipChildren
+                } else {
+                    TraversalAction::DoChildren(())
+                }
+            },
+            |surface, states, _| {
+                if !found.get() && surface.is_alive() {
+                    found.set(
                         !states
                             .cached_state
                             .get::<SurfaceAttributes>()
                             .current()
                             .frame_callbacks
-                            .is_empty()
-                    })
-                })
+                            .is_empty(),
+                    );
+                }
+            },
+            |_, _, _| !found.get(),
+        );
+        found.get()
     }
 
     pub(crate) fn independent_callback_timeout(&self, now: Instant) -> Option<Duration> {
@@ -384,6 +414,7 @@ impl ServerState {
         self.presentation_claims.roots.remove(&surface);
         self.presentation_claims.local_handoffs.remove(&surface);
         self.independent_callbacks.remove(&surface);
+        self.dirty_callback_roots.remove(&surface);
         for (_, groups) in &mut self.staged_frame_callbacks {
             groups.retain(|group| group.root != surface);
         }

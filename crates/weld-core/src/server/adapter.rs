@@ -242,6 +242,7 @@ impl WaylandClientAdapter {
         };
         let PendingSurfaceTreeSnapshot {
             feedback,
+            has_frame_callbacks: _,
             client_mapped,
             root,
             window_geometry,

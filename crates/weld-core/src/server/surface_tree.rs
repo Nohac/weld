@@ -55,6 +55,7 @@ pub struct PendingSurfaceBufferUpdate {
 #[derive(Debug)]
 pub struct PendingSurfaceTreeSnapshot {
     pub(crate) feedback: Vec<(SurfaceLayerId, PresentationFeedbackCachedState)>,
+    pub(crate) has_frame_callbacks: bool,
     pub client_mapped: bool,
     pub root: Option<SurfaceLayerPlacement>,
     pub window_geometry: Option<SurfaceWindowGeometry>,
@@ -78,6 +79,8 @@ struct TreeUpdateScratch {
     committed: Vec<CommittedNode>,
     live_ids: HashSet<ObjectId>,
     content_updates: HashMap<ObjectId, PendingSurfaceBufferContent>,
+    index_by_id: HashMap<ObjectId, usize>,
+    visible: Vec<Option<bool>>,
 }
 
 impl Default for SurfaceTreeState {
@@ -217,6 +220,7 @@ impl SurfaceTreeState {
         .entered();
 
         let mut scratch = std::mem::take(&mut self.scratch);
+        let mut has_frame_callbacks = false;
         with_surface_tree_upward(
             root,
             TraversalContext::default(),
@@ -231,6 +235,7 @@ impl SurfaceTreeState {
                 let position = context.position + surface_offset(states);
                 let mut attributes = states.cached_state.get::<SurfaceAttributes>();
                 let current = attributes.current();
+                has_frame_callbacks |= !current.frame_callbacks.is_empty();
                 let mut syncobj = states.cached_state.get::<DrmSyncobjCachedState>();
                 let syncobj = syncobj.current();
                 syncobj.acquire_point = None;
@@ -262,15 +267,20 @@ impl SurfaceTreeState {
         );
         self.root_geometry = root_geometry;
 
-        scratch.live_ids.extend(
-            scratch
-                .committed
-                .iter()
-                .map(|committed| committed.node.object_id.clone()),
-        );
-        self.buffers
-            .retain(|object_id, _| scratch.live_ids.contains(object_id));
-        scratch.live_ids.clear();
+        if scratch.committed.len() == 1 {
+            let only_id = &scratch.committed[0].node.object_id;
+            self.buffers.retain(|object_id, _| object_id == only_id);
+        } else {
+            scratch.live_ids.extend(
+                scratch
+                    .committed
+                    .iter()
+                    .map(|committed| committed.node.object_id.clone()),
+            );
+            self.buffers
+                .retain(|object_id, _| scratch.live_ids.contains(object_id));
+            scratch.live_ids.clear();
+        }
         self.nodes.clear();
 
         for mut committed in scratch.committed.drain(..) {
@@ -283,8 +293,15 @@ impl SurfaceTreeState {
             self.nodes.push(committed.node);
         }
         self.refresh_input_rects(&root.id());
-        let snapshot = self.snapshot(root.id(), &mut scratch.content_updates);
+        let snapshot = self.snapshot(
+            root.id(),
+            has_frame_callbacks,
+            &mut scratch.content_updates,
+            &mut scratch.index_by_id,
+            &mut scratch.visible,
+        );
         scratch.content_updates.clear();
+        scratch.index_by_id.clear();
         self.scratch = scratch;
         snapshot
     }
@@ -317,7 +334,15 @@ impl SurfaceTreeState {
             .retain(|node| !removed_ids.contains(&node.object_id));
         self.buffers
             .retain(|object_id, _| !removed_ids.contains(object_id));
-        self.snapshot(root.id(), &mut HashMap::new())
+        let mut index_by_id = HashMap::new();
+        let mut visible = Vec::new();
+        self.snapshot(
+            root.id(),
+            false,
+            &mut HashMap::new(),
+            &mut index_by_id,
+            &mut visible,
+        )
     }
 
     pub(super) fn client_mapped(&self, root: &WlSurface) -> bool {
@@ -447,7 +472,10 @@ impl SurfaceTreeState {
     fn snapshot(
         &self,
         root_id: ObjectId,
+        has_frame_callbacks: bool,
         content_updates: &mut HashMap<ObjectId, PendingSurfaceBufferContent>,
+        index_by_id: &mut HashMap<ObjectId, usize>,
+        visible: &mut Vec<Option<bool>>,
     ) -> PendingSurfaceTreeSnapshot {
         let _snapshot_span = tracing::trace_span!(
             target: crate::PROFILE_TARGET,
@@ -460,6 +488,7 @@ impl SurfaceTreeState {
             .get(&root_id)
             .is_some_and(|buffer| buffer.client_mapped);
         let root_index = self.nodes.iter().position(|node| node.object_id == root_id);
+        self.compute_visibility(index_by_id, visible);
         let (root, window_geometry) = self
             .placement(&root_id, (0, 0).into())
             .map(|root| {
@@ -471,8 +500,9 @@ impl SurfaceTreeState {
             .map(|index| {
                 self.nodes[index + 1..]
                     .iter()
-                    .filter(|node| self.protocol_visible(node))
-                    .filter_map(|node| self.placement(&node.object_id, node.position))
+                    .enumerate()
+                    .filter(|(offset, _)| visible[index + 1 + offset] == Some(true))
+                    .filter_map(|(_, node)| self.placement(&node.object_id, node.position))
                     .collect()
             })
             .unwrap_or_default();
@@ -480,8 +510,9 @@ impl SurfaceTreeState {
             .map(|index| {
                 self.nodes[index..]
                     .iter()
-                    .filter(|node| self.protocol_visible(node))
-                    .filter_map(|node| self.input_placement(node))
+                    .enumerate()
+                    .filter(|(offset, _)| visible[index + offset] == Some(true))
+                    .filter_map(|(_, node)| self.input_placement(node))
                     .collect()
             })
             .unwrap_or_default();
@@ -516,7 +547,7 @@ impl SurfaceTreeState {
             });
             if client_mapped
                 && root_index.is_some_and(|root| index >= root)
-                && self.protocol_visible(node)
+                && visible[index] == Some(true)
                 && !pending.callbacks.is_empty()
                 && let Some(buffer) = self.buffers.get(&node.object_id)
             {
@@ -525,6 +556,7 @@ impl SurfaceTreeState {
         }
         PendingSurfaceTreeSnapshot {
             feedback,
+            has_frame_callbacks,
             client_mapped,
             root,
             window_geometry,
@@ -617,23 +649,77 @@ impl SurfaceTreeState {
         })
     }
 
-    fn protocol_visible(&self, node: &TreeNode) -> bool {
-        let mut current = Some(node.object_id.clone());
-        while let Some(object_id) = current {
-            if !self
-                .buffers
-                .get(&object_id)
-                .is_some_and(|buffer| buffer.client_mapped)
-            {
-                return false;
-            }
-            current = self
-                .nodes
-                .iter()
-                .find(|candidate| candidate.object_id == object_id)
-                .and_then(|candidate| candidate.parent.clone());
+    fn compute_visibility(
+        &self,
+        index_by_id: &mut HashMap<ObjectId, usize>,
+        visible: &mut Vec<Option<bool>>,
+    ) {
+        let len = self.nodes.len();
+        visible.clear();
+        visible.resize(len, None);
+        if len == 0 {
+            return;
         }
-        true
+        if len == 1 {
+            let node = &self.nodes[0];
+            let mapped = self
+                .buffers
+                .get(&node.object_id)
+                .is_some_and(|buffer| buffer.client_mapped);
+            visible[0] = Some(mapped && node.parent.is_none());
+            return;
+        }
+        index_by_id.clear();
+        for (index, node) in self.nodes.iter().enumerate() {
+            index_by_id.insert(node.object_id.clone(), index);
+        }
+        let mut chain = Vec::new();
+        for start in 0..len {
+            if visible[start].is_some() {
+                continue;
+            }
+            chain.clear();
+            let mut current = Some(start);
+            let result = loop {
+                let Some(index) = current else {
+                    break true;
+                };
+                if let Some(cached) = visible[index] {
+                    break cached;
+                }
+                if chain.contains(&index) {
+                    break false;
+                }
+                chain.push(index);
+                let node = &self.nodes[index];
+                if !self
+                    .buffers
+                    .get(&node.object_id)
+                    .is_some_and(|buffer| buffer.client_mapped)
+                {
+                    break false;
+                }
+                current = match &node.parent {
+                    Some(parent_id) => match index_by_id.get(parent_id).copied() {
+                        Some(parent_index) => Some(parent_index),
+                        None => {
+                            if !self
+                                .buffers
+                                .get(parent_id)
+                                .is_some_and(|buffer| buffer.client_mapped)
+                            {
+                                break false;
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                };
+            };
+            for &index in &chain {
+                visible[index] = Some(result);
+            }
+        }
     }
 }
 

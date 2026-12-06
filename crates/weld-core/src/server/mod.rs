@@ -48,7 +48,7 @@ pub use surface_tree::{
 };
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     os::fd::AsFd,
     rc::Rc,
@@ -175,6 +175,7 @@ pub struct ServerState {
     presentation_requested: bool,
     next_presentation_id: u64,
     staged_frame_callbacks: VecDeque<(u64, Vec<presentation::SurfaceCallbacks>)>,
+    dirty_callback_roots: HashSet<SurfaceId>,
     presentation_claims: presentation::PresentationClaims,
     independent_callbacks: HashMap<SurfaceId, Vec<presentation::SurfaceCallbacks>>,
     next_surface_id: Option<u64>,
@@ -457,6 +458,7 @@ impl ServerState {
             presentation_requested: false,
             next_presentation_id: 1,
             staged_frame_callbacks: VecDeque::new(),
+            dirty_callback_roots: HashSet::new(),
             presentation_claims: presentation::PresentationClaims::default(),
             independent_callbacks: HashMap::new(),
             next_surface_id: Some(1),

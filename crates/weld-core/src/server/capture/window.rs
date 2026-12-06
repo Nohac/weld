@@ -32,8 +32,8 @@ use std::{
 };
 use weld_client::{
     ClientCursor, ClientSurfaceEvent, ClientSurfaceEventKind, ClientSurfaceMetadata,
-    ClientSurfaceRole, ComposedBuffer, CompositionCursor, LogicalPoint, SourceViews,
-    SurfaceBufferChange, SurfaceStreamMode,
+    ClientSurfaceRole, ComposedBuffer, CompositionCursor, LogicalPoint, PopupState, SourceViews,
+    SurfaceBufferChange, SurfaceStreamMode, ToplevelState,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,9 +69,13 @@ pub(super) struct WindowSources {
     handles: HashMap<SurfaceId, ForeignToplevelHandle>,
     metadata: HashMap<SurfaceId, ClientSurfaceMetadata>,
     members: HashSet<SurfaceId>,
+    toplevel_roles: HashMap<SurfaceId, ToplevelState>,
+    popup_roles: HashMap<SurfaceId, PopupState>,
+    viewports: HashMap<SurfaceId, Extent>,
     demand: HashSet<SurfaceId>,
     revisions: HashMap<SurfaceId, u64>,
     views: SourceViews,
+    retaining_views: bool,
     render_node: Option<PathBuf>,
     renderer: Option<WindowImageCapture>,
 }
@@ -91,20 +95,60 @@ impl WindowSources {
             handles: HashMap::new(),
             metadata: HashMap::new(),
             members: HashSet::new(),
+            toplevel_roles: HashMap::new(),
+            popup_roles: HashMap::new(),
+            viewports: HashMap::new(),
             demand: HashSet::new(),
             revisions: HashMap::new(),
             views: SourceViews::new(SurfaceStreamMode::Composited),
+            retaining_views: false,
             render_node,
             renderer: None,
         }
     }
     pub(super) fn extent(&self, surface: SurfaceId) -> Option<Extent> {
         self.handles.get(&surface)?;
-        let geometry = self.views.viewport(surface)?;
-        Some(Extent::new(
-            geometry.view.source_width.ceil() as u32,
-            geometry.view.source_height.ceil() as u32,
-        ))
+        self.viewports.get(&surface).copied()
+    }
+    fn root_for(&self, surface: SurfaceId) -> Option<SurfaceId> {
+        let mut current = surface;
+        for _ in 0..128 {
+            if self.toplevel_roles.contains_key(&current) {
+                return Some(current);
+            }
+            current = self.popup_roles.get(&current)?.owner;
+        }
+        None
+    }
+    fn ensure_retained_views(&mut self) {
+        if self.retaining_views {
+            return;
+        }
+        self.retaining_views = true;
+        for (&surface, &role) in &self.toplevel_roles {
+            let _ = self.views.retain(
+                (),
+                ClientSurfaceEvent {
+                    surface,
+                    kind: ClientSurfaceEventKind::Role(ClientSurfaceRole::Toplevel(role)),
+                },
+            );
+        }
+        for (&surface, &role) in &self.popup_roles {
+            let _ = self.views.retain(
+                (),
+                ClientSurfaceEvent {
+                    surface,
+                    kind: ClientSurfaceEventKind::Role(ClientSurfaceRole::Popup(role)),
+                },
+            );
+        }
+    }
+    fn clear_retained_views(&mut self) {
+        if self.retaining_views {
+            self.views = SourceViews::new(SurfaceStreamMode::Composited);
+            self.retaining_views = false;
+        }
     }
     fn scene(&mut self, surface: SurfaceId) -> Result<ComposedBuffer> {
         let (_, event) = self
@@ -155,16 +199,45 @@ impl ServerState {
         if event.surface.source() != WAYLAND_CLIENT_SOURCE {
             return;
         }
+        let has_window_capture = self.capture.sessions.iter().any(|session| {
+            matches!(
+                CaptureTarget::of(&session.source()),
+                Some(CaptureTarget::Window(_))
+            )
+        });
         let windows = &mut self.capture.windows;
         let id = event.surface;
-        let previous_root = windows.views.root(id);
+        let previous_root = windows.root_for(id);
         match &event.kind {
-            ClientSurfaceEventKind::Role(ClientSurfaceRole::Toplevel(_))
-            | ClientSurfaceEventKind::Role(ClientSurfaceRole::Popup(_)) => {
+            ClientSurfaceEventKind::Role(ClientSurfaceRole::Toplevel(role)) => {
                 windows.members.insert(id);
+                windows.toplevel_roles.insert(id, *role);
+                windows.popup_roles.remove(&id);
+            }
+            ClientSurfaceEventKind::Role(ClientSurfaceRole::Popup(popup)) => {
+                windows.members.insert(id);
+                windows.toplevel_roles.remove(&id);
+                windows.popup_roles.insert(id, *popup);
+            }
+            ClientSurfaceEventKind::Commit(commit) => {
+                if let Some(root) = commit.root.filter(|_| commit.mapped) {
+                    let geometry = commit.window_geometry.map_or(root.view, |g| g.view);
+                    windows.viewports.insert(
+                        id,
+                        Extent::new(
+                            geometry.source_width.ceil() as u32,
+                            geometry.source_height.ceil() as u32,
+                        ),
+                    );
+                } else {
+                    windows.viewports.remove(&id);
+                }
             }
             ClientSurfaceEventKind::Destroyed => {
                 windows.members.remove(&id);
+                windows.toplevel_roles.remove(&id);
+                windows.popup_roles.remove(&id);
+                windows.viewports.remove(&id);
                 windows.metadata.remove(&id);
                 if let Some(handle) = windows.handles.remove(&id) {
                     handle.send_closed();
@@ -181,8 +254,14 @@ impl ServerState {
         {
             return;
         }
-        if let Err(error) = windows.views.retain((), event.clone()) {
-            tracing::warn!(%error, "could not retain capture scene");
+        let current_root = windows.root_for(id);
+        if has_window_capture {
+            windows.ensure_retained_views();
+            if let Err(error) = windows.views.retain((), event.clone()) {
+                tracing::warn!(%error, "could not retain capture scene");
+            }
+        } else {
+            windows.clear_retained_views();
         }
         if matches!(
             event.kind,
@@ -190,7 +269,6 @@ impl ServerState {
                 | ClientSurfaceEventKind::Role(_)
                 | ClientSurfaceEventKind::Destroyed
         ) {
-            let current_root = windows.views.root(id);
             for root in previous_root
                 .into_iter()
                 .chain(current_root.filter(|root| Some(*root) != previous_root))
@@ -203,7 +281,7 @@ impl ServerState {
                 }
             }
         }
-        if windows.views.root(id) == Some(id) && windows.views.viewport(id).is_some() {
+        if current_root == Some(id) && windows.viewports.contains_key(&id) {
             let empty = ClientSurfaceMetadata::default();
             let metadata = windows.metadata.get(&id).unwrap_or(&empty);
             if let Some(handle) = windows.handles.get(&id) {
@@ -226,6 +304,15 @@ impl ServerState {
     }
 
     pub(super) fn refresh_capture_demand(&mut self) {
+        let has_window_session = self.capture.sessions.iter().any(|session| {
+            matches!(
+                CaptureTarget::of(&session.source()),
+                Some(CaptureTarget::Window(_))
+            )
+        });
+        if !has_window_session {
+            self.capture.windows.clear_retained_views();
+        }
         // A session may remain open while its recorder is paused. Only admitted
         // frame requests keep hidden applications producing new content.
         let roots: HashSet<_> = self
@@ -253,8 +340,7 @@ impl ServerState {
             .filter(|id| {
                 self.capture
                     .windows
-                    .views
-                    .root(*id)
+                    .root_for(*id)
                     .is_some_and(|root| roots.contains(&root))
             })
             .collect();
@@ -337,6 +423,16 @@ impl ServerState {
                 // ext-image-copy-capture permits waiting indefinitely for source
                 // changes after the first frame. Recorder demand alone is not
                 // new content and must not drive repeated GPU copies.
+                self.capture.pending[index].waiting_for_change = true;
+                continue;
+            }
+            if self.capture.windows.views.viewport(id).is_none() {
+                if !self.capture.pending[index].waiting_for_change
+                    && let Some(toplevel) = self.toplevels.get(id)
+                    && let crate::server::window::WindowSurface::Xdg(surface) = &toplevel.surface
+                {
+                    surface.send_configure();
+                }
                 self.capture.pending[index].waiting_for_change = true;
                 continue;
             }

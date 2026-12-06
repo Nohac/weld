@@ -462,6 +462,9 @@ impl NativeDriver<HostEvent> for DrmDriver {
     }
     fn timeout(&self, now: Instant) -> std::time::Duration {
         let mut timeout = self.frame_state.composition_timeout(now);
+        if self.input_pending {
+            timeout = timeout.min(self.next_input_update.saturating_duration_since(now));
+        }
         if self.target == SessionTarget::ActivePhysical
             && physical_scene_ready(&self.frame_state, now)
             && let Some(presentation_timeout) = self.presentation_schedule.timeout(now)

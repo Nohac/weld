@@ -594,44 +594,39 @@ impl ServerState {
         }
     }
 
-    pub(super) fn mapped_frame_roots(&self) -> impl Iterator<Item = (SurfaceId, WlSurface)> + '_ {
-        self.toplevels
-            .values()
-            .filter(|toplevel| {
-                let root = toplevel.surface.wl_surface();
-                toplevel.surface.alive() && toplevel.tree.client_mapped(root)
+    pub(super) fn mapped_frame_root(&self, id: SurfaceId) -> Option<WlSurface> {
+        if let Some(toplevel) = self.toplevels.get(id) {
+            let root = toplevel.surface.wl_surface();
+            return (toplevel.surface.alive()
+                && root.is_alive()
+                && toplevel.tree.client_mapped(root))
+            .then(|| root.clone());
+        }
+        if let Some(popup) = self.popups.get(id) {
+            let root = popup.surface.wl_surface();
+            return (popup.surface.alive() && root.is_alive() && popup.tree.client_mapped(root))
+                .then(|| root.clone());
+        }
+        if let Some(layer) = self.layers.0.get(id) {
+            let root = layer.surface.wl_surface();
+            return (layer.surface.layer_surface().alive()
+                && root.is_alive()
+                && layer.tree.client_mapped(root))
+            .then(|| root.clone());
+        }
+        None
+    }
+
+    fn has_live_surface(&self, id: SurfaceId) -> bool {
+        self.toplevels.get(id).is_some_and(|toplevel| {
+            toplevel.surface.alive() && toplevel.surface.wl_surface().is_alive()
+        }) || self
+            .popups
+            .get(id)
+            .is_some_and(|popup| popup.surface.alive() && popup.surface.wl_surface().is_alive())
+            || self.layers.0.get(id).is_some_and(|layer| {
+                layer.surface.layer_surface().alive() && layer.surface.wl_surface().is_alive()
             })
-            .filter_map(|toplevel| {
-                let root = toplevel.surface.wl_surface();
-                self.toplevels
-                    .id_for_surface(root)
-                    .map(|id| (id, root.clone()))
-            })
-            .chain(
-                self.popups
-                    .values()
-                    .filter(|popup| {
-                        let root = popup.surface.wl_surface();
-                        popup.surface.alive() && popup.tree.client_mapped(root)
-                    })
-                    .filter_map(|popup| {
-                        let root = popup.surface.wl_surface();
-                        self.popups
-                            .id_for_surface(root)
-                            .map(|id| (id, root.clone()))
-                    }),
-            )
-            .chain(self.layers.0.values().filter_map(|layer| {
-                let root = layer.surface.wl_surface();
-                (layer.surface.layer_surface().alive() && layer.tree.client_mapped(root))
-                    .then(|| {
-                        self.layers
-                            .id_for_surface(root)
-                            .map(|id| (id, root.clone()))
-                    })
-                    .flatten()
-            }))
-            .filter(|(_, root)| root.is_alive())
     }
 
     pub(crate) fn stage_frame_callbacks(&mut self) -> u64 {
@@ -639,8 +634,20 @@ impl ServerState {
         let presentation_id = self.next_presentation_id;
         self.next_presentation_id = self.next_presentation_id.saturating_add(1);
         let mut callbacks = Vec::new();
-        for (id, root) in self.mapped_frame_roots() {
-            if self.presentation_claims.native(id) {
+        if !self.dirty_callback_roots.is_empty() {
+            let dirty = std::mem::take(&mut self.dirty_callback_roots);
+            for id in dirty {
+                if !self.has_live_surface(id) {
+                    continue;
+                }
+                if !self.presentation_claims.native(id) {
+                    self.dirty_callback_roots.insert(id);
+                    continue;
+                }
+                let Some(root) = self.mapped_frame_root(id) else {
+                    self.dirty_callback_roots.insert(id);
+                    continue;
+                };
                 callbacks.extend(super::presentation::take_callbacks(id, &root));
             }
         }

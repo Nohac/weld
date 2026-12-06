@@ -103,10 +103,13 @@ impl ServerState {
         }
     }
     pub(super) fn publish_surface_snapshot(
-        &self,
+        &mut self,
         surface: crate::surface::SurfaceId,
         mut snapshot: super::PendingSurfaceTreeSnapshot,
     ) {
+        if snapshot.has_frame_callbacks {
+            self.dirty_callback_roots.insert(surface);
+        }
         if !self.presentation_claims.native(surface) {
             snapshot.feedback.clear();
         }
