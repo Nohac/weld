@@ -1332,6 +1332,15 @@ impl CompositionHost for AppShell {
     fn take_render_settlement(&mut self) -> bool {
         AppShell::take_render_settlement(self)
     }
+
+    fn scanout_candidate(&self, output: OutputId) -> Option<weld_core::ScanoutCandidate> {
+        let output_state = self.outputs.get(&output)?;
+        crate::scanout::scanout_candidate(
+            self.app.world(),
+            output_state.camera,
+            output_state.configuration.extent(),
+        )
+    }
 }
 
 impl ApplicationHost for AppShell {

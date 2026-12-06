@@ -107,6 +107,7 @@ struct CachedSurfaceBuffer {
     view: Option<SurfaceContentView>,
     opaque: bool,
     client_mapped: bool,
+    dmabuf_buffer: Option<WlBuffer>,
     input: SurfaceInputRegion,
 }
 
@@ -358,6 +359,22 @@ impl SurfaceTreeState {
             .is_some_and(|buffer| buffer.client_mapped)
     }
 
+    pub(super) fn scanout_buffer(
+        &self,
+        layer: SurfaceLayerId,
+    ) -> Option<(WlBuffer, wl_output::Transform, bool)> {
+        let cached = self
+            .buffers
+            .values()
+            .find(|cached| cached.layer == layer && cached.client_mapped)?;
+        let buffer = cached.dmabuf_buffer.as_ref()?;
+        if !buffer.is_alive() {
+            return None;
+        }
+        let metadata = cached.metadata?;
+        Some((buffer.clone(), metadata.transform, cached.opaque))
+    }
+
     fn apply_commit(
         &mut self,
         surface_id: SurfaceId,
@@ -409,14 +426,20 @@ impl SurfaceTreeState {
                 cached.client_mapped = true;
                 match imported {
                     Ok(imported) => {
+                        let is_dmabuf = matches!(
+                            imported.content,
+                            PendingSurfaceBufferContent::ImportedDmabuf(_)
+                        );
                         cached.metadata = Some(imported.metadata);
                         cached.view = Some(imported.view);
                         cached.opaque = imported.opaque;
+                        cached.dmabuf_buffer = is_dmabuf.then_some(buffer);
                         content_updates.insert(object_id, imported.content);
                     }
                     Err(error) => {
                         cached.metadata = None;
                         cached.view = None;
+                        cached.dmabuf_buffer = None;
                         warn!(%error, ?surface_id, surface = ?object_id, "could not import a mapped client buffer");
                     }
                 }
@@ -425,6 +448,7 @@ impl SurfaceTreeState {
                 cached.metadata = None;
                 cached.view = None;
                 cached.client_mapped = false;
+                cached.dmabuf_buffer = None;
             }
             None => {
                 let Some(previous) = cached.metadata else {
@@ -471,6 +495,7 @@ impl SurfaceTreeState {
                 view: None,
                 opaque: false,
                 client_mapped: false,
+                dmabuf_buffer: None,
                 input: SurfaceInputRegion::default(),
             },
         );

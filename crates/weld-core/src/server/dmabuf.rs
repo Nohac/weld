@@ -6,7 +6,10 @@ use std::{
 };
 
 use smithay::{
-    backend::allocator::{Buffer, Format, dmabuf::Dmabuf},
+    backend::{
+        allocator::{Buffer, Format, dmabuf::Dmabuf},
+        renderer::utils::Buffer as WaylandBuffer,
+    },
     reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
     reexports::wayland_server::{Resource, backend::ObjectId},
     wayland::dmabuf::{
@@ -158,8 +161,8 @@ where
 #[derive(Default)]
 pub(super) struct DmabufReleaseStore {
     tracker: ReleaseTracker<ObjectId>,
-    buffers: HashMap<ObjectId, WlBuffer>,
-    release_points: HashMap<DmabufReleaseId, DrmSyncPoint>,
+    buffers: HashMap<ObjectId, WaylandBuffer>,
+    release_points: HashMap<ObjectId, Vec<DrmSyncPoint>>,
 }
 
 impl DmabufReleaseStore {
@@ -170,28 +173,39 @@ impl DmabufReleaseStore {
     ) -> Option<DmabufReleaseId> {
         let key = buffer.id();
         let id = self.tracker.register(key.clone())?;
-        self.buffers.entry(key).or_insert(buffer);
+        self.buffers
+            .entry(key.clone())
+            .or_insert_with(|| WaylandBuffer::with_implicit(buffer));
         if let Some(release_point) = release_point {
-            self.release_points.insert(id, release_point);
+            self.release_points
+                .entry(key)
+                .or_default()
+                .push(release_point);
         }
         Some(id)
     }
 
+    pub(super) fn buffer(&self, key: &ObjectId) -> Option<WaylandBuffer> {
+        self.buffers.get(key).cloned()
+    }
+
+    pub(super) fn register_scanout(&mut self, buffer: WlBuffer) -> Option<DmabufReleaseId> {
+        self.register(buffer, None)
+    }
+
     pub(super) fn complete(&mut self, id: DmabufReleaseId) {
-        signal_release_point(
-            self.release_points.remove(&id),
-            "client DMA-BUF GPU completion",
-        );
         let Some(completion) = self.tracker.complete(id) else {
             return;
         };
         if completion.final_use {
-            let buffer = self.buffers.remove(&completion.key);
-            if completion.release_resource
-                && let Some(buffer) = buffer
-            {
-                buffer.release();
+            if let Some(points) = self.release_points.remove(&completion.key) {
+                for point in points {
+                    signal_release_point(Some(point), "client DMA-BUF final use completion");
+                }
             }
+            // Dropping the shared `WaylandBuffer` sends `wl_buffer.release()`
+            // once both GPU leases and any DRM scanout planes release it.
+            let _ = self.buffers.remove(&completion.key);
         }
         debug!(
             ?id,

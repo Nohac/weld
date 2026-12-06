@@ -113,6 +113,41 @@ use toplevel::ToplevelStore;
 
 const WELD_SOCKET_NAME: &str = "weld-0";
 
+/// Live Wayland DMA-BUF resolved from a [`crate::host::ScanoutCandidate`].
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedScanoutBuffer {
+    pub(crate) buffer: smithay::backend::renderer::utils::Buffer,
+    pub(crate) opaque: bool,
+}
+
+/// Tracks whether zero, one, or multiple client surfaces committed since the
+/// last DRM physical composition, allowing overlay-only frames to skip
+/// dirtying the primary composition plane.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CommittedSurfaceSet {
+    #[default]
+    None,
+    One(SurfaceId),
+    Many,
+}
+
+impl CommittedSurfaceSet {
+    fn record(&mut self, surface: SurfaceId) {
+        *self = match *self {
+            Self::None => Self::One(surface),
+            Self::One(existing) if existing == surface => Self::One(existing),
+            Self::One(_) | Self::Many => Self::Many,
+        };
+    }
+
+    fn take_sole(&mut self) -> Option<SurfaceId> {
+        match std::mem::take(self) {
+            Self::One(surface) => Some(surface),
+            Self::None | Self::Many => None,
+        }
+    }
+}
+
 /// Smithay state kept outside Bevy's ECS world.
 pub struct ServerState {
     // Taken only while dispatch runs callbacks borrowing this state.
@@ -176,6 +211,7 @@ pub struct ServerState {
     next_presentation_id: u64,
     staged_frame_callbacks: VecDeque<(u64, Vec<presentation::SurfaceCallbacks>)>,
     dirty_callback_roots: HashSet<SurfaceId>,
+    committed_since_present: CommittedSurfaceSet,
     presentation_claims: presentation::PresentationClaims,
     independent_callbacks: HashMap<SurfaceId, Vec<presentation::SurfaceCallbacks>>,
     next_surface_id: Option<u64>,
@@ -452,6 +488,7 @@ impl ServerState {
             next_presentation_id: 1,
             staged_frame_callbacks: VecDeque::new(),
             dirty_callback_roots: HashSet::new(),
+            committed_since_present: CommittedSurfaceSet::None,
             presentation_claims: presentation::PresentationClaims::default(),
             independent_callbacks: HashMap::new(),
             next_surface_id: Some(1),
@@ -535,6 +572,96 @@ impl ServerState {
         for release in releases.drain(..) {
             self.dmabuf_releases.complete(release);
         }
+    }
+
+    /// Resolves a host-supplied [`crate::host::ScanoutCandidate`] to a live,
+    /// DRM-scanout-eligible Wayland DMA-BUF [`WlBuffer`].
+    pub(crate) fn resolve_scanout_buffer(
+        &self,
+        candidate: &crate::host::ScanoutCandidate,
+    ) -> Option<ResolvedScanoutBuffer> {
+        use smithay::{
+            backend::allocator::{Buffer, Modifier, dmabuf::DmabufFlags},
+            reexports::wayland_server::{Resource, protocol::wl_output},
+            wayland::dmabuf::get_dmabuf,
+        };
+        if candidate.surface.source() != crate::WAYLAND_CLIENT_SOURCE {
+            return None;
+        }
+        let tree = self
+            .toplevels
+            .get(candidate.surface)
+            .map(|state| &state.tree)
+            .or_else(|| self.popups.get(candidate.surface).map(|state| &state.tree))
+            .or_else(|| {
+                self.layers
+                    .0
+                    .get(candidate.surface)
+                    .map(|state| &state.tree)
+            })?;
+        let (wl_buffer, transform, opaque) = tree.scanout_buffer(candidate.layer)?;
+        if transform != wl_output::Transform::Normal {
+            return None;
+        }
+        let buffer = self.dmabuf_releases.buffer(&wl_buffer.id())?;
+        let dmabuf = get_dmabuf(&wl_buffer).ok()?;
+        if dmabuf.num_planes() != 1
+            || dmabuf.format().modifier == Modifier::Invalid
+            || dmabuf.flags().contains(DmabufFlags::Y_INVERT)
+        {
+            return None;
+        }
+        let size = dmabuf.size();
+        if size.w <= 0 || size.h <= 0 {
+            return None;
+        }
+        let src_x = f64::from(candidate.source_x);
+        let src_y = f64::from(candidate.source_y);
+        let src_w = f64::from(candidate.source_width);
+        let src_h = f64::from(candidate.source_height);
+        if !src_x.is_finite()
+            || !src_y.is_finite()
+            || !src_w.is_finite()
+            || !src_h.is_finite()
+            || src_x < 0.0
+            || src_y < 0.0
+            || src_w <= 0.0
+            || src_h <= 0.0
+            || src_x + src_w > f64::from(size.w) + 0.01
+            || src_y + src_h > f64::from(size.h) + 0.01
+        {
+            return None;
+        }
+        Some(ResolvedScanoutBuffer {
+            buffer,
+            opaque: opaque && candidate.opaque,
+        })
+    }
+
+    pub(crate) fn register_scanout_use(
+        &mut self,
+        buffer: &smithay::backend::renderer::utils::Buffer,
+    ) -> Option<crate::dmabuf::DmabufReleaseId> {
+        let wl_buffer: smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer =
+            (**buffer).clone();
+        self.dmabuf_releases.register_scanout(wl_buffer)
+    }
+
+    pub(crate) fn complete_scanout_releases(
+        &mut self,
+        releases: impl IntoIterator<Item = crate::dmabuf::DmabufReleaseId>,
+    ) {
+        for release in releases {
+            self.dmabuf_releases.complete(release);
+        }
+    }
+
+    pub(crate) fn take_sole_committed_surface(&mut self) -> Option<SurfaceId> {
+        self.committed_since_present.take_sole()
+    }
+
+    pub(crate) fn clear_committed_surfaces(&mut self) {
+        self.committed_since_present = CommittedSurfaceSet::None;
     }
 
     pub(crate) fn take_completed_dmabuf_uses(&mut self) -> Vec<ClientBufferUseId> {

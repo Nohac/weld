@@ -558,6 +558,36 @@ pub trait CompositionHost {
     fn take_render_settlement(&mut self) -> bool {
         false
     }
+    /// Returns an unoccluded client surface layer eligible for hardware DRM
+    /// primary or overlay plane scanout on `output`, if any.
+    fn scanout_candidate(&self, _output: OutputId) -> Option<ScanoutCandidate> {
+        None
+    }
+}
+
+/// Unoccluded client surface layer eligible for hardware DRM plane scanout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScanoutCandidate {
+    /// Client surface owning this layer.
+    pub surface: crate::surface::SurfaceId,
+    /// Specific layer (root or subsurface) displaying the buffer.
+    pub layer: weld_client::SurfaceLayerId,
+    /// Committed surface tree revision currently bound to this layer.
+    pub revision: u64,
+    /// Source crop rectangle in buffer pixels `(x, y, width, height)`.
+    pub source_x: f32,
+    pub source_y: f32,
+    pub source_width: f32,
+    pub source_height: f32,
+    /// Destination rectangle in output physical pixels `(x, y, width, height)`.
+    pub dst_x: i32,
+    pub dst_y: i32,
+    pub dst_width: i32,
+    pub dst_height: i32,
+    /// Whether this layer covers the entire output for primary-plane direct scanout.
+    pub covers_output: bool,
+    /// Whether the layer's buffer format is opaque.
+    pub opaque: bool,
 }
 
 /// One owner of policy and optional local composition; never two owners of an app.

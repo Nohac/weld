@@ -407,6 +407,13 @@ impl ServerState {
             .min()
     }
 
+    pub(crate) fn has_active_output_capture(&self, output: OutputId) -> bool {
+        self.capture
+            .sessions
+            .iter()
+            .any(|session| session.source().user_data().get::<OutputId>() == Some(&output))
+    }
+
     /// Submit a copy before the presenter can reuse its composition texture.
     pub(crate) fn capture_output_frame(
         &mut self,
@@ -416,12 +423,7 @@ impl ServerState {
         queue: &wgpu::Queue,
         worker: &CaptureWorker,
     ) {
-        if !self
-            .capture
-            .sessions
-            .iter()
-            .any(|session| session.source().user_data().get::<OutputId>() == Some(&output))
-        {
+        if !self.has_active_output_capture(output) {
             return;
         }
         let snapshot =

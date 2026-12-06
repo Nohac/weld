@@ -16,10 +16,14 @@ use tracing::warn;
 use crate::{
     OutputId, OutputScale,
     cursor::{CursorConfiguration, CursorImage},
-    host::{CompositionFrame, CompositionHost},
+    dmabuf::DmabufReleaseId,
+    host::{CompositionFrame, CompositionHost, ScanoutCandidate, SurfacePresentation},
     input::InputPosition,
     server::ServerState,
+    surface::SurfaceId,
 };
+use smithay::backend::renderer::utils::Buffer as WaylandBuffer;
+use weld_client::{ClientCommitRevision, SurfaceLayerId};
 
 use crate::runtime::callbacks::{CallbackLedger, complete_callback_batches, stage_callback_batch};
 
@@ -27,7 +31,9 @@ use super::{
     cursor::{CursorResources, CursorState},
     device::{OutputManager, PhysicalOutput, SubmittedFrame},
     output::SelectedOutput,
-    renderer::{BatchFinish, CompositionElement, DrmRenderState, DrmRenderer, OutputElement},
+    renderer::{
+        BatchFinish, CompositionElement, DrmRenderState, DrmRenderer, OutputElement, ScanoutSlot,
+    },
 };
 
 pub(super) struct FrameDelivery<'a> {
@@ -115,6 +121,10 @@ struct PhysicalOutputState {
     output: PhysicalOutput,
     gamma: Option<super::gamma::GammaDevice>,
     composition: CompositionElement,
+    scanout: ScanoutSlot,
+    active_scanout_release: Option<DmabufReleaseId>,
+    queued_scanout_release: Option<DmabufReleaseId>,
+    active_overlay: Option<(SurfaceId, SurfaceLayerId)>,
     cursor: CursorState,
     admission: FrameAdmission,
     logical_origin: crate::surface::LogicalPoint,
@@ -186,6 +196,10 @@ impl PhysicalDesktop {
                 crtc: selected.crtc,
                 output,
                 composition: CompositionElement::new(selected.id, selected.configuration.extent())?,
+                scanout: ScanoutSlot::new(),
+                active_scanout_release: None,
+                queued_scanout_release: None,
+                active_overlay: None,
                 cursor: CursorState::new(
                     CursorConfiguration::default(),
                     selected.configuration.scale().value(),
@@ -269,6 +283,22 @@ impl PhysicalDesktop {
     pub(super) fn request_all_compositions(&mut self) {
         for output in &mut self.outputs {
             output.composition.mark_dirty();
+        }
+    }
+
+    /// Marks composition elements dirty, skipping outputs whose sole change is
+    /// an already-active hardware overlay surface so the primary plane can stay
+    /// untouched while the overlay plane flips.
+    pub(super) fn request_compositions_for_content(&mut self, sole_committed: Option<SurfaceId>) {
+        for output in &mut self.outputs {
+            let overlay_only = sole_committed.is_some_and(|surface| {
+                output
+                    .active_overlay
+                    .is_some_and(|(overlay_surface, _)| overlay_surface == surface)
+            });
+            if !overlay_only {
+                output.composition.mark_dirty();
+            }
         }
     }
 
@@ -385,7 +415,23 @@ impl PhysicalDesktop {
 
         self.render_state.begin_batch()?;
         let lock_generation = server.lock_generation();
-        let prepared = match self.prepare_outputs(&indices, lock_generation.is_some()) {
+        let scanouts = indices
+            .iter()
+            .map(|&index| {
+                let output_id = self.outputs[index].id;
+                if lock_generation.is_some() || server.has_active_output_capture(output_id) {
+                    return None;
+                }
+                let candidate = host.scanout_candidate(output_id)?;
+                let resolved = server.resolve_scanout_buffer(&candidate)?;
+                Some(ResolvedScanout {
+                    candidate,
+                    buffer: resolved.buffer,
+                    opaque: resolved.opaque,
+                })
+            })
+            .collect::<Vec<_>>();
+        let prepared = match self.prepare_outputs(&indices, &scanouts, lock_generation.is_some()) {
             PrepareBatch::Ready(prepared) => prepared,
             PrepareBatch::Inactive => {
                 self.render_state.abort_batch();
@@ -448,6 +494,18 @@ impl PhysicalDesktop {
                 outcome.empty.push(output.id);
                 continue;
             }
+            if lock_generation.is_none()
+                && !feedback.contains_key(&output.id)
+                && let Some(active) = &frame.direct_scanout
+                && let Some(batch) =
+                    server.take_presentation_feedback(output.id, &[active.presentation])
+            {
+                feedback.insert(output.id, batch);
+            }
+            let queued_release = frame
+                .direct_scanout
+                .as_ref()
+                .and_then(|active| server.register_scanout_use(&active.buffer));
             match output.output.queue_frame(SubmittedFrame {
                 generation: output.generation,
                 presentation_id,
@@ -455,6 +513,11 @@ impl PhysicalDesktop {
                     .filter(|_| self.render_state.composition_drawn(output.id)),
             }) {
                 Ok(()) => {
+                    if let Some(stale) =
+                        std::mem::replace(&mut output.queued_scanout_release, queued_release)
+                    {
+                        server.complete_scanout_releases([stale]);
+                    }
                     output.feedback = feedback.remove(&output.id);
                     let completed = output
                         .admission
@@ -466,6 +529,8 @@ impl PhysicalDesktop {
                         output = ?output.id,
                         batch_outputs = requested_outputs.len(),
                         hardware_cursor = frame.hardware_cursor,
+                        primary_scanout = frame.primary_scanout,
+                        overlay_scanout = frame.overlay_scanout,
                         composition_drawn = self.render_state.composition_drawn(output.id),
                         needs_sync = frame.needs_sync,
                         gpu_wait_micros = self.render_state.last_gpu_wait().as_micros(),
@@ -474,16 +539,23 @@ impl PhysicalDesktop {
                     );
                 }
                 Err(FrameError::EmptyFrame) => {
+                    server.complete_scanout_releases(queued_release);
                     outcome.empty.push(output.id);
                     let completed = callbacks.remove_output(output.id);
                     complete_callback_batches(server, completed);
                 }
                 Err(FrameError::DrmError(DrmError::DeviceInactive)) => {
+                    server.complete_scanout_releases(queued_release);
                     outcome.inactive = true;
                     let completed = callbacks.remove_output(output.id);
                     complete_callback_batches(server, completed);
                 }
                 Err(error) => {
+                    server.complete_scanout_releases(queued_release);
+                    server.complete_scanout_releases(output.queued_scanout_release.take());
+                    server.complete_scanout_releases(output.active_scanout_release.take());
+                    output.active_overlay = None;
+                    output.scanout.clear();
                     output.available = false;
                     let completed = callbacks.remove_output(output.id);
                     complete_callback_batches(server, completed);
@@ -494,9 +566,14 @@ impl PhysicalDesktop {
         Ok(outcome)
     }
 
-    fn prepare_outputs(&mut self, indices: &[usize], locked: bool) -> PrepareBatch {
+    fn prepare_outputs(
+        &mut self,
+        indices: &[usize],
+        scanouts: &[Option<ResolvedScanout>],
+        locked: bool,
+    ) -> PrepareBatch {
         let mut prepared = Vec::with_capacity(indices.len());
-        for index in indices.iter().copied() {
+        for (&index, resolved_scanout) in indices.iter().zip(scanouts) {
             let output = &mut self.outputs[index];
             let mut renderer = self.render_state.renderer(output.id);
             let cursor = match if locked {
@@ -511,16 +588,45 @@ impl PhysicalDesktop {
                     continue;
                 }
             };
-            let mut elements: Vec<OutputElement<DrmRenderer<'_>>> = Vec::with_capacity(2);
+            let mut elements: Vec<OutputElement<DrmRenderer<'_>>> = Vec::with_capacity(3);
             if let Some(cursor) = cursor {
                 elements.push(OutputElement::from(cursor));
             }
-            elements.push(OutputElement::from(output.composition.clone()));
+            let mode = match resolved_scanout {
+                Some(resolved) if resolved.candidate.covers_output && resolved.opaque => {
+                    let element = output.scanout.element(
+                        output.id,
+                        output.extent,
+                        resolved.buffer.clone(),
+                        &resolved.candidate,
+                        resolved.opaque,
+                    );
+                    elements.push(OutputElement::from(element));
+                    ScanoutMode::PrimaryScanout
+                }
+                Some(resolved) if resolved.opaque => {
+                    let element = output.scanout.element(
+                        output.id,
+                        output.extent,
+                        resolved.buffer.clone(),
+                        &resolved.candidate,
+                        resolved.opaque,
+                    );
+                    elements.push(OutputElement::from(element));
+                    elements.push(OutputElement::from(output.composition.clone()));
+                    ScanoutMode::OverlayScanout
+                }
+                _ => {
+                    output.scanout.clear();
+                    elements.push(OutputElement::from(output.composition.clone()));
+                    ScanoutMode::CompositionOnly
+                }
+            };
             let result = match output.output.render_frame(
                 &mut renderer,
                 &elements,
                 smithay::backend::renderer::Color32F::BLACK,
-                FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
+                frame_flags_for_scanout(mode),
             ) {
                 Ok(result) => result,
                 Err(RenderFrameError::PrepareFrame(FrameError::DrmError(
@@ -541,10 +647,34 @@ impl PhysicalDesktop {
                 warn!(output = ?output.id, %error, "disabled output after render synchronization failed");
                 continue;
             }
+            let primary_scanout = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
+            let overlay_scanout = !result.overlay_elements.is_empty();
+            let direct_scanout = if primary_scanout || overlay_scanout {
+                resolved_scanout.as_ref().map(|resolved| ActiveScanout {
+                    buffer: resolved.buffer.clone(),
+                    presentation: SurfacePresentation {
+                        surface: resolved.candidate.surface,
+                        layer: resolved.candidate.layer,
+                        revision: ClientCommitRevision::new(resolved.candidate.revision),
+                    },
+                })
+            } else {
+                None
+            };
+            output.active_overlay = if overlay_scanout {
+                resolved_scanout
+                    .as_ref()
+                    .map(|resolved| (resolved.candidate.surface, resolved.candidate.layer))
+            } else {
+                None
+            };
             prepared.push(PreparedOutput {
                 index,
                 empty: result.is_empty,
                 hardware_cursor: result.cursor_element.is_some(),
+                primary_scanout,
+                overlay_scanout,
+                direct_scanout,
                 needs_sync,
             });
         }
@@ -555,6 +685,7 @@ impl PhysicalDesktop {
         &mut self,
         crtc: crtc::Handle,
         metadata: Option<smithay::backend::drm::DrmEventMetadata>,
+        server: &mut ServerState,
     ) -> Result<Option<(OutputId, RetiredFrame)>> {
         let Some(output) = self.outputs.iter_mut().find(|output| output.crtc == crtc) else {
             return Ok(None);
@@ -571,6 +702,9 @@ impl PhysicalDesktop {
         if submitted.generation != output.generation {
             return Ok(None);
         }
+        let retired_scanout = output.active_scanout_release.take();
+        output.active_scanout_release = output.queued_scanout_release.take();
+        server.complete_scanout_releases(retired_scanout);
         if let Some(feedback) = output.feedback.take() {
             feedback.presented(crate::server::presentation_time::PresentationTiming::drm(
                 metadata,
@@ -594,11 +728,17 @@ impl PhysicalDesktop {
         Ok(Some((output.id, admission)))
     }
 
-    pub(super) fn pause(&mut self) {
+    pub(super) fn pause(&mut self) -> Vec<DmabufReleaseId> {
+        let mut releases = Vec::new();
         for output in &mut self.outputs {
             output.feedback = None;
+            output.active_overlay = None;
+            output.scanout.clear();
+            releases.extend(output.queued_scanout_release.take());
+            releases.extend(output.active_scanout_release.take());
         }
         self.manager.pause();
+        releases
     }
 
     pub(super) fn activate(&mut self) -> Result<()> {
@@ -657,10 +797,43 @@ impl PhysicalDesktop {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanoutMode {
+    CompositionOnly,
+    PrimaryScanout,
+    OverlayScanout,
+}
+
+fn frame_flags_for_scanout(mode: ScanoutMode) -> FrameFlags {
+    match mode {
+        ScanoutMode::CompositionOnly => FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
+        ScanoutMode::PrimaryScanout => {
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        }
+        ScanoutMode::OverlayScanout => {
+            FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        }
+    }
+}
+
+struct ResolvedScanout {
+    candidate: ScanoutCandidate,
+    buffer: WaylandBuffer,
+    opaque: bool,
+}
+
+struct ActiveScanout {
+    buffer: WaylandBuffer,
+    presentation: SurfacePresentation,
+}
+
 struct PreparedOutput {
     index: usize,
     empty: bool,
     hardware_cursor: bool,
+    primary_scanout: bool,
+    overlay_scanout: bool,
+    direct_scanout: Option<ActiveScanout>,
     needs_sync: bool,
 }
 
@@ -671,7 +844,26 @@ enum PrepareBatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{CallbackLedger, FrameAdmission, OutputId, RetiredFrame};
+    use super::{
+        CallbackLedger, FrameAdmission, FrameFlags, OutputId, RetiredFrame, ScanoutMode,
+        frame_flags_for_scanout,
+    };
+
+    #[test]
+    fn scanout_modes_select_matching_drm_plane_flags() {
+        assert_eq!(
+            frame_flags_for_scanout(ScanoutMode::CompositionOnly),
+            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        assert_eq!(
+            frame_flags_for_scanout(ScanoutMode::PrimaryScanout),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        assert_eq!(
+            frame_flags_for_scanout(ScanoutMode::OverlayScanout),
+            FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+    }
 
     #[test]
     fn queued_frame_opens_client_callback_without_releasing_scanout_admission() {

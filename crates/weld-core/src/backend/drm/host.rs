@@ -527,7 +527,8 @@ impl NativeDriver<HostEvent> for DrmDriver {
                     state.data.server.apply_pending_client_work();
                     self.libinput_context.suspend();
                     self.desktop.restore_gamma();
-                    self.desktop.pause();
+                    let releases = self.desktop.pause();
+                    state.data.server.complete_scanout_releases(releases);
                 }
                 HostEvent::Session(SessionEvent::ActivateSession) => {
                     tracing::debug!(target: "weld_render_state", "DRM session activated; restoring physical presentation");
@@ -553,7 +554,9 @@ impl NativeDriver<HostEvent> for DrmDriver {
                 } => {
                     let vblank_at = Instant::now();
                     let sequence = metadata.as_ref().map(|event| event.sequence);
-                    let retired = self.desktop.retire(crtc, metadata)?;
+                    let retired = self
+                        .desktop
+                        .retire(crtc, metadata, &mut state.data.server)?;
                     if let Some((output, retired)) = retired {
                         state
                             .data
@@ -942,7 +945,14 @@ impl NativeDriver<HostEvent> for DrmDriver {
                     capture_forced_owned = capture && self.target == SessionTarget::ActivePhysical;
                 }
                 CompositionRoute::Physical => {
-                    self.desktop.request_all_compositions();
+                    let sole_committed = if frame.work.advance_main {
+                        state.data.server.clear_committed_surfaces();
+                        None
+                    } else {
+                        state.data.server.take_sole_committed_surface()
+                    };
+                    self.desktop
+                        .request_compositions_for_content(sole_committed);
                     self.presentation_schedule.request_composition_all();
                 }
             }
@@ -1054,7 +1064,7 @@ impl NativeDriver<HostEvent> for DrmDriver {
         if self.target == SessionTarget::ActivePhysical {
             self.desktop.restore_gamma();
         }
-        self.desktop.pause();
+        let _ = self.desktop.pause();
     }
 }
 

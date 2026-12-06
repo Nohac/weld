@@ -673,6 +673,59 @@ pub fn take_surface_actions(world: &mut World) -> Vec<SurfaceAction> {
     crate::layer_shell::resolve_focus_actions(world, actions)
 }
 
+pub(crate) struct SurfaceScanoutInfo {
+    pub(crate) surface: SurfaceId,
+    pub(crate) layer: SurfaceLayerId,
+    pub(crate) revision: u64,
+    pub(crate) source_x: f32,
+    pub(crate) source_y: f32,
+    pub(crate) source_width: f32,
+    pub(crate) source_height: f32,
+    pub(crate) opaque: bool,
+    pub(crate) has_rounded_clip: bool,
+    pub(crate) y_inverted: bool,
+    pub(crate) has_dmabuf: bool,
+}
+
+pub(crate) fn surface_scanout_info(world: &World, entity: Entity) -> Option<SurfaceScanoutInfo> {
+    let material_node = world.get::<MaterialNode<SurfaceUiMaterial>>(entity)?;
+    let selector = world
+        .get_resource::<MaterialSelectorRegistry>()?
+        .0
+        .get(&material_node.0.id())?;
+    let material = world
+        .get_resource::<Assets<SurfaceUiMaterial>>()?
+        .get(&material_node.0)?;
+    let entry = world
+        .get_resource::<SurfaceRegistry>()?
+        .entries
+        .get(&selector.surface)?;
+    let buffer = entry.buffers.get(&selector.layer)?;
+    let revision = entry
+        .revision
+        .map(weld_client::ClientCommitRevision::raw)
+        .unwrap_or(0);
+    let has_dmabuf = buffer.displayed_dmabuf.is_some() || buffer.pending_dmabuf.is_some();
+    let y_inverted = buffer
+        .pending_dmabuf
+        .as_ref()
+        .or(buffer.displayed_dmabuf.as_ref())
+        .is_some_and(|image| image.y_inverted);
+    Some(SurfaceScanoutInfo {
+        surface: selector.surface,
+        layer: selector.layer,
+        revision,
+        source_x: material.parameters.source_rect.x,
+        source_y: material.parameters.source_rect.y,
+        source_width: material.parameters.source_rect.z,
+        source_height: material.parameters.source_rect.w,
+        opaque: buffer.opaque,
+        has_rounded_clip: material.parameters.clip.x.w >= 0.0,
+        y_inverted,
+        has_dmabuf,
+    })
+}
+
 pub(crate) fn has_surface_frame(world: &World) -> bool {
     world
         .get_resource::<SurfaceRegistry>()

@@ -20,11 +20,12 @@ use smithay::{
         renderer::{
             Bind, Color32F, ContextId, DebugFlags, Frame, ImportMem, Renderer, RendererSuper,
             Texture, TextureFilter,
-            element::{Element, Id, Kind, RenderElement},
+            element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
             sync::SyncPoint,
-            utils::{CommitCounter, OpaqueRegions},
+            utils::{Buffer as WaylandBuffer, CommitCounter, OpaqueRegions},
         },
     },
+    reexports::wayland_server::{Resource, backend::ObjectId},
     render_elements,
     utils::{
         Buffer as BufferCoord, Physical, Rectangle, Scale, Size, Transform, user_data::UserDataMap,
@@ -67,17 +68,20 @@ impl Error for DrmRenderError {}
 #[derive(Clone)]
 pub(super) enum DrmTexture {
     Composition { output: OutputId, extent: Extent },
+    CompositionFallback { output: OutputId, extent: Extent },
     Memory(Arc<MemoryTexture>),
 }
 
 impl fmt::Debug for DrmTexture {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Composition { output, extent } => formatter
-                .debug_struct("Composition")
-                .field("output", output)
-                .field("extent", extent)
-                .finish(),
+            Self::Composition { output, extent } | Self::CompositionFallback { output, extent } => {
+                formatter
+                    .debug_struct("Composition")
+                    .field("output", output)
+                    .field("extent", extent)
+                    .finish()
+            }
             Self::Memory(texture) => formatter
                 .debug_struct("Memory")
                 .field("extent", &texture.extent)
@@ -103,7 +107,7 @@ impl Texture for DrmTexture {
 impl DrmTexture {
     fn extent(&self) -> Extent {
         match self {
-            Self::Composition { extent, .. } => *extent,
+            Self::Composition { extent, .. } | Self::CompositionFallback { extent, .. } => *extent,
             Self::Memory(texture) => texture.extent,
         }
     }
@@ -734,6 +738,17 @@ impl DrmFrame<'_> {
         Ok(())
     }
 
+    fn render_composition_if_needed(
+        &mut self,
+        output: OutputId,
+        extent: Extent,
+    ) -> Result<(), DrmRenderError> {
+        if self.composition_drawn && output == self.output {
+            return Ok(());
+        }
+        self.render_composition(output, extent)
+    }
+
     fn render_composition(
         &mut self,
         output: OutputId,
@@ -903,6 +918,14 @@ impl Frame for DrmFrame<'_> {
                 }
                 self.render_composition(*output, *extent)
             }
+            DrmTexture::CompositionFallback { output, extent } => {
+                if src_transform != Transform::Normal || alpha != 1.0 {
+                    return Err(DrmRenderError::message(
+                        "Weld scanout fallback must be an opaque normal element",
+                    ));
+                }
+                self.render_composition_if_needed(*output, *extent)
+            }
             DrmTexture::Memory(texture) => {
                 let full_source = Rectangle::from_size(Size::from((
                     f64::from(texture.extent.width),
@@ -1015,8 +1038,173 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ScanoutStateKey {
+    buffer_id: ObjectId,
+    revision: u64,
+    src_bits: [u64; 4],
+    dst: Rectangle<i32, Physical>,
+    covers_output: bool,
+    opaque: bool,
+}
+
+/// Stable per-output scanout element state preserving [`Id`] and [`CommitCounter`]
+/// across frames for Smithay's framebuffer cache and damage tracker.
+pub(super) struct ScanoutSlot {
+    id: Id,
+    commit: CommitCounter,
+    last: Option<ScanoutStateKey>,
+}
+
+impl ScanoutSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            last: None,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.last = None;
+    }
+
+    pub(super) fn element(
+        &mut self,
+        output: OutputId,
+        output_extent: Extent,
+        buffer: WaylandBuffer,
+        candidate: &crate::host::ScanoutCandidate,
+        opaque: bool,
+    ) -> ScanoutElement {
+        let src = Rectangle::new(
+            (f64::from(candidate.source_x), f64::from(candidate.source_y)).into(),
+            Size::from((
+                f64::from(candidate.source_width),
+                f64::from(candidate.source_height),
+            )),
+        );
+        let dst = Rectangle::new(
+            (candidate.dst_x, candidate.dst_y).into(),
+            Size::from((candidate.dst_width, candidate.dst_height)),
+        );
+        let key = ScanoutStateKey {
+            buffer_id: buffer.id(),
+            revision: candidate.revision,
+            src_bits: [
+                src.loc.x.to_bits(),
+                src.loc.y.to_bits(),
+                src.size.w.to_bits(),
+                src.size.h.to_bits(),
+            ],
+            dst,
+            covers_output: candidate.covers_output,
+            opaque,
+        };
+        if self.last.as_ref() != Some(&key) {
+            self.commit.increment();
+            self.last = Some(key);
+        }
+        ScanoutElement {
+            id: self.id.clone(),
+            fallback_texture: DrmTexture::CompositionFallback {
+                output,
+                extent: output_extent,
+            },
+            output_extent,
+            buffer,
+            src,
+            geometry: dst,
+            opaque,
+            covers_output: candidate.covers_output,
+            commit: self.commit,
+        }
+    }
+}
+
+/// Client DMA-BUF element offered to Smithay for hardware primary or overlay
+/// plane scanout, falling back seamlessly to full Weld composition if the DRM
+/// driver rejects plane assignment.
+#[derive(Debug, Clone)]
+pub(super) struct ScanoutElement {
+    id: Id,
+    fallback_texture: DrmTexture,
+    output_extent: Extent,
+    buffer: WaylandBuffer,
+    src: Rectangle<f64, BufferCoord>,
+    geometry: Rectangle<i32, Physical>,
+    opaque: bool,
+    covers_output: bool,
+    commit: CommitCounter,
+}
+
+impl Element for ScanoutElement {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        self.src
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.geometry
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        if self.covers_output && self.opaque {
+            OpaqueRegions::from_slice(&[Rectangle::from_size(self.geometry.size)])
+        } else {
+            OpaqueRegions::default()
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::ScanoutCandidate
+    }
+}
+
+impl<R> RenderElement<R> for ScanoutElement
+where
+    R: Renderer<TextureId = DrmTexture>,
+{
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        _src: Rectangle<f64, BufferCoord>,
+        _dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&UserDataMap>,
+    ) -> Result<(), R::Error> {
+        frame.render_texture_from_to(
+            &self.fallback_texture,
+            Rectangle::from_size(Size::from((
+                f64::from(self.output_extent.width),
+                f64::from(self.output_extent.height),
+            ))),
+            Rectangle::from_size(Size::from((
+                self.output_extent.width as i32,
+                self.output_extent.height as i32,
+            ))),
+            damage,
+            opaque_regions,
+            Transform::Normal,
+            1.0,
+        )
+    }
+
+    fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        Some(UnderlyingStorage::Wayland(&self.buffer))
+    }
+}
+
 // Rust has no stable trait aliases; this names the exact Smithay renderer
-// contract shared by Weld's two output element variants.
+// contract shared by Weld's output element variants.
 pub(super) trait OutputRenderer: ImportMem + Renderer<TextureId = DrmTexture> {}
 
 impl<R> OutputRenderer for R where R: ImportMem + Renderer<TextureId = DrmTexture> {}
@@ -1024,6 +1212,7 @@ impl<R> OutputRenderer for R where R: ImportMem + Renderer<TextureId = DrmTextur
 render_elements! {
     pub(super) OutputElement<R> where R: OutputRenderer;
     Composition=CompositionElement,
+    Scanout=ScanoutElement,
     Cursor=smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement<R>,
 }
 

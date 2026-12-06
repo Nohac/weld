@@ -19,6 +19,7 @@ pub mod layer_shell;
 pub mod output;
 pub mod pixel_snap;
 pub mod retained_ui;
+mod scanout;
 mod shell;
 mod shm;
 #[path = "surface.rs"]

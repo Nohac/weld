@@ -107,6 +107,7 @@ impl ServerState {
         surface: crate::surface::SurfaceId,
         mut snapshot: super::PendingSurfaceTreeSnapshot,
     ) {
+        self.committed_since_present.record(surface);
         if snapshot.has_frame_callbacks {
             self.dirty_callback_roots.insert(surface);
         }
