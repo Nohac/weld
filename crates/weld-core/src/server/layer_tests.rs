@@ -337,7 +337,7 @@ fn panel_reservation_launcher_focus_and_remap_follow_protocol_lifecycle() {
 
 #[test]
 #[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
-fn unchanged_layer_buffer_commit_skips_work_area_and_presentation_wake() {
+fn unchanged_layer_buffer_commit_skips_work_area_but_requests_presentation_and_frame_callback() {
     let mut f = Fixture::new();
     let root = f.surface(92);
     let layer = f
@@ -372,10 +372,13 @@ fn unchanged_layer_buffer_commit_skips_work_area_and_presentation_wake() {
         .expect("initial work area")
         .1;
     assert_eq!((initial.min_y(), initial.height()), (28.0, 572.0));
-    f.server.presentation_requested = false;
+    let _ = f.server.stage_frame_callbacks();
+    assert!(!f.server.presentation_requested());
 
     // A content-only buffer commit on the mapped layer must not re-publish the
-    // unchanged work area or request a layout/presentation wake.
+    // unchanged work area, but must still set presentation_requested so the
+    // compositor stages and delivers its frame callbacks (e.g. slurp overlays).
+    root.frame(&f.queue.handle(), true);
     root.attach(Some(&f.buffer()), 0, 0);
     root.commit();
     f.sync();
@@ -384,7 +387,14 @@ fn unchanged_layer_buffer_commit_skips_work_area_and_presentation_wake() {
         "unchanged layer commit must not re-emit pending work area"
     );
     assert!(
-        !f.server.presentation_requested(),
-        "unchanged layer commit must not request presentation wake"
+        f.server.presentation_requested(),
+        "layer content commit must request presentation so frame callbacks can be staged"
+    );
+    let presentation_id = f.server.stage_frame_callbacks();
+    f.server.complete_frame_callbacks(presentation_id);
+    f.sync();
+    assert_eq!(
+        f.observer.frames, 1,
+        "mapped layer frame callback must fire after a content-only commit"
     );
 }

@@ -159,6 +159,7 @@ impl ServerState {
         if was_mapped && !mapped {
             self.clear_input_focus_for_surface(root, self.event_time());
         }
+        self.presentation_requested = true;
         self.publish_surface_snapshot(id, snapshot);
         true
     }
