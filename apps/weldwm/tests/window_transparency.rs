@@ -47,6 +47,7 @@ fn publish(
         metadata,
         Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
             bgra_pixels: bgra.repeat((size * size) as usize),
+            damage: None,
         })),
         |_| {},
     )

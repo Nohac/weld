@@ -181,7 +181,10 @@ pub fn import_client_shm(
     let mut bgra_pixels = vec![0; expected];
     file.read_exact(&mut bgra_pixels)
         .context("failed to read sealed SHM pixels")?;
-    Ok(WaylandShmBuffer { bgra_pixels })
+    Ok(WaylandShmBuffer {
+        bgra_pixels,
+        damage: None,
+    })
 }
 
 fn packed_bgra_len(metadata: ClientBufferMetadata) -> anyhow::Result<usize> {
@@ -203,10 +206,21 @@ pub enum DirectClientBufferAccess {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirectClientBufferImporter;
 
+/// One damaged rectangle in buffer pixel coordinates for partial SHM uploads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShmDamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// One already-copied SHM buffer retained until application import.
 #[derive(Debug)]
 pub struct WaylandShmBuffer {
     pub bgra_pixels: Vec<u8>,
+    /// Buffer-space damaged rectangles; `None` requests a full texture upload.
+    pub damage: Option<Vec<ShmDamageRect>>,
 }
 
 /// Stable identity of one imported live Wayland buffer.
@@ -239,10 +253,9 @@ impl DmabufReleaseId {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum DmabufEvent {
-    GpuUseCompleted(ClientBufferUseId),
-    LeaseCompleted(DmabufReleaseId),
+    GpuUsesCompleted(Vec<ClientBufferUseId>),
 }
 
 /// A validated DMA-BUF crossing into the shell renderer.
@@ -304,6 +317,7 @@ mod tests {
             ClientBufferMetadata::new(Extent::new(1, 1), false),
             Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
                 bgra_pixels: vec![0; 4],
+                damage: None,
             })),
             |_| {},
         )
@@ -323,6 +337,7 @@ mod tests {
             metadata,
             Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
                 bgra_pixels: pixels.clone(),
+                damage: None,
             })),
             |_| {},
         )

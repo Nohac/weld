@@ -95,6 +95,7 @@ mod tests {
             ClientBufferMetadata::new(Extent::new(1, 1), true),
             Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
                 bgra_pixels: pixels.clone(),
+                damage: None,
             })),
             |_| {},
         )

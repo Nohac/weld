@@ -347,7 +347,10 @@ fn surface_snapshot_with_size(
                 ClientBufferUseId::new(weld_core::WAYLAND_CLIENT_SOURCE, 1),
                 metadata,
                 Rc::new(weld_core::dmabuf::DirectClientBufferAccess::Shm(
-                    weld_core::dmabuf::WaylandShmBuffer { bgra_pixels },
+                    weld_core::dmabuf::WaylandShmBuffer {
+                        bgra_pixels,
+                        damage: None,
+                    },
                 )),
                 |_| {},
             )

@@ -22,7 +22,7 @@ use bevy::{
     ui_render::ImageNodeBindGroups,
 };
 use weld_client::{Extent, SurfaceLayerId};
-use weld_core::surface::SurfaceId;
+use weld_core::{dmabuf::ShmDamageRect, surface::SurfaceId};
 
 struct UploadedImage {
     handle: Handle<Image>,
@@ -105,6 +105,7 @@ impl ShmImages {
         layer: SurfaceLayerId,
         extent: Extent,
         pixels: &[u8],
+        damage: Option<&[ShmDamageRect]>,
     ) -> Result<Handle<Image>> {
         let row_bytes = extent.width.checked_mul(4).context("SHM row overflow")?;
         ensure!(
@@ -120,12 +121,12 @@ impl ShmImages {
             height: extent.height,
             depth_or_array_layers: 1,
         };
-        if self
+        let recreated = self
             .images
             .get(&surface)
             .and_then(|layers| layers.get(&layer))
-            .is_none_or(|image| image.texture.size() != size)
-        {
+            .is_none_or(|image| image.texture.size() != size);
+        if recreated {
             let image = self.create(app, size)?;
             if let Some(previous) = self.images.entry(surface).or_default().insert(layer, image) {
                 retire(app, &previous.handle);
@@ -139,16 +140,52 @@ impl ShmImages {
         // write_texture owns its staging copy before returning. The retained host
         // snapshot can be released immediately; the next composition submission
         // orders this write after earlier draws and before sampling the new pixels.
-        self.queue.write_texture(
-            image.texture.as_image_copy(),
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row_bytes),
-                rows_per_image: Some(extent.height),
-            },
-            size,
-        );
+        if !recreated && let Some(rects) = damage {
+            for rect in rects {
+                if rect.width == 0
+                    || rect.height == 0
+                    || rect.x.saturating_add(rect.width) > extent.width
+                    || rect.y.saturating_add(rect.height) > extent.height
+                {
+                    continue;
+                }
+                let offset = u64::from(rect.y) * u64::from(row_bytes) + u64::from(rect.x) * 4;
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &image.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: rect.x,
+                            y: rect.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(extent.height),
+                    },
+                    wgpu::Extent3d {
+                        width: rect.width,
+                        height: rect.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        } else {
+            self.queue.write_texture(
+                image.texture.as_image_copy(),
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(extent.height),
+                },
+                size,
+            );
+        }
         Ok(image.handle.clone())
     }
 

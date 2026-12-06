@@ -5,13 +5,13 @@ use smithay::{
     reexports::wayland_server::protocol::{wl_buffer, wl_output, wl_shm},
     utils::{Buffer as BufferCoord, Logical, Rectangle, Size, Transform},
     wayland::{
-        compositor::SurfaceData,
+        compositor::{Damage, SurfaceData},
         shm::{BufferData, with_buffer_contents},
         viewporter::{ViewportCachedState, ensure_viewport_valid},
     },
 };
 
-use crate::surface::SurfaceContentView;
+use crate::{dmabuf::ShmDamageRect, surface::SurfaceContentView};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SurfaceBufferMetadata {
@@ -162,6 +162,77 @@ fn translate_surface_content_view(
         bail!("client surface viewport cannot be represented by the SHM image path");
     }
     Ok(view)
+}
+
+const MAX_SHM_DAMAGE_RECTS: usize = 16;
+
+/// Translates Wayland surface/buffer damage into clipped buffer-pixel upload
+/// rectangles. Returns `None` when a full-buffer upload is safer or cheaper.
+pub(super) fn buffer_damage_rects(
+    damage: &[Damage],
+    metadata: SurfaceBufferMetadata,
+    has_viewport: bool,
+) -> Option<Vec<ShmDamageRect>> {
+    if damage.is_empty() || metadata.transform != wl_output::Transform::Normal {
+        return None;
+    }
+    let width = i64::from(metadata.width);
+    let height = i64::from(metadata.height);
+    let total_area = u64::from(metadata.width).checked_mul(u64::from(metadata.height))?;
+    if total_area == 0 {
+        return Some(Vec::new());
+    }
+    let scale = i64::from(metadata.scale);
+    let mut rects = Vec::with_capacity(damage.len().min(MAX_SHM_DAMAGE_RECTS));
+    let mut damaged_area: u64 = 0;
+    for entry in damage {
+        let (x0, y0, x1, y1) = match *entry {
+            Damage::Buffer(rect) => {
+                let x0 = i64::from(rect.loc.x);
+                let y0 = i64::from(rect.loc.y);
+                let x1 = x0.saturating_add(i64::from(rect.size.w));
+                let y1 = y0.saturating_add(i64::from(rect.size.h));
+                (x0, y0, x1, y1)
+            }
+            Damage::Surface(rect) => {
+                if has_viewport {
+                    return None;
+                }
+                let x0 = i64::from(rect.loc.x).saturating_mul(scale);
+                let y0 = i64::from(rect.loc.y).saturating_mul(scale);
+                let x1 = i64::from(rect.loc.x)
+                    .saturating_add(i64::from(rect.size.w))
+                    .saturating_mul(scale);
+                let y1 = i64::from(rect.loc.y)
+                    .saturating_add(i64::from(rect.size.h))
+                    .saturating_mul(scale);
+                (x0, y0, x1, y1)
+            }
+        };
+        let x0 = x0.clamp(0, width);
+        let y0 = y0.clamp(0, height);
+        let x1 = x1.clamp(x0, width);
+        let y1 = y1.clamp(y0, height);
+        let rect_width = (x1 - x0) as u32;
+        let rect_height = (y1 - y0) as u32;
+        if rect_width == 0 || rect_height == 0 {
+            continue;
+        }
+        if rects.len() >= MAX_SHM_DAMAGE_RECTS {
+            return None;
+        }
+        damaged_area = damaged_area.saturating_add(u64::from(rect_width) * u64::from(rect_height));
+        if damaged_area.saturating_mul(2) >= total_area {
+            return None;
+        }
+        rects.push(ShmDamageRect {
+            x: x0 as u32,
+            y: y0 as u32,
+            width: rect_width,
+            height: rect_height,
+        });
+    }
+    Some(rects)
 }
 
 pub(super) fn checked_buffer_scale(buffer_scale: i32) -> Result<u32> {
@@ -346,6 +417,74 @@ mod tests {
         let pixels = normalize_bgra_rows(&[3, 2, 1, 0], 1, 1, 4, wl_shm::Format::Xrgb8888)
             .expect("valid XRGB pixel");
         assert_eq!(pixels, [3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn shm_damage_translation_clips_scales_and_coalesces_large_updates() {
+        let meta = metadata(200, 100, 2);
+        assert_eq!(buffer_damage_rects(&[], meta, false), None);
+
+        let clipped = buffer_damage_rects(
+            &[Damage::Buffer(Rectangle::new(
+                (-5, 10).into(),
+                (25, 20).into(),
+            ))],
+            meta,
+            false,
+        );
+        assert_eq!(
+            clipped,
+            Some(vec![ShmDamageRect {
+                x: 0,
+                y: 10,
+                width: 20,
+                height: 20,
+            }])
+        );
+
+        let scaled = buffer_damage_rects(
+            &[Damage::Surface(Rectangle::new(
+                (5, 10).into(),
+                (10, 5).into(),
+            ))],
+            meta,
+            false,
+        );
+        assert_eq!(
+            scaled,
+            Some(vec![ShmDamageRect {
+                x: 10,
+                y: 20,
+                width: 20,
+                height: 10,
+            }])
+        );
+
+        assert_eq!(
+            buffer_damage_rects(
+                &[Damage::Surface(Rectangle::new(
+                    (0, 0).into(),
+                    (10, 10).into()
+                ))],
+                meta,
+                true,
+            ),
+            None,
+            "surface-space damage with active viewport falls back to full upload"
+        );
+
+        assert_eq!(
+            buffer_damage_rects(
+                &[Damage::Buffer(Rectangle::new(
+                    (0, 0).into(),
+                    (150, 100).into()
+                ))],
+                meta,
+                false,
+            ),
+            None,
+            "damage covering at least half the buffer falls back to full upload"
+        );
     }
 
     #[test]

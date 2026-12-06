@@ -936,7 +936,14 @@ impl AppShell {
                                 let DirectClientBufferAccess::Shm(snapshot) = access.as_ref() else {
                                     return None;
                                 };
-                                match self.shm_images.upload(&mut self.app, surface, buffer.layer, metadata.extent, &snapshot.bgra_pixels) {
+                                match self.shm_images.upload(
+                                    &mut self.app,
+                                    surface,
+                                    buffer.layer,
+                                    metadata.extent,
+                                    &snapshot.bgra_pixels,
+                                    snapshot.damage.as_deref(),
+                                ) {
                                     Ok(image) => SurfaceBufferContent::UploadedImage(image),
                                     Err(error) => {
                                         imported_all = false;
@@ -2198,6 +2205,7 @@ mod tests {
                 std::rc::Rc::new(weld_core::dmabuf::DirectClientBufferAccess::Shm(
                     weld_core::dmabuf::WaylandShmBuffer {
                         bgra_pixels: vec![0; 4],
+                        damage: None,
                     },
                 )),
                 move |_| completed.set(completed.get() + 1),
@@ -3728,6 +3736,7 @@ mod tests {
             std::rc::Rc::new(weld_core::dmabuf::DirectClientBufferAccess::Shm(
                 weld_core::dmabuf::WaylandShmBuffer {
                     bgra_pixels: pixels,
+                    damage: None,
                 },
             )),
             |_| {},

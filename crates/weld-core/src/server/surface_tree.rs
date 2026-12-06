@@ -13,13 +13,14 @@ use smithay::{
     utils::{IsAlive, Logical, Point, Rectangle},
     wayland::{
         compositor::{
-            BufferAssignment, RectangleKind, RegionAttributes, SUBSURFACE_ROLE,
+            BufferAssignment, Damage, RectangleKind, RegionAttributes, SUBSURFACE_ROLE,
             SubsurfaceCachedState, SurfaceAttributes, TraversalAction, get_parent,
             is_sync_subsurface, with_states, with_surface_tree_upward,
         },
         dmabuf::get_dmabuf,
         drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState},
         presentation::PresentationFeedbackCachedState,
+        viewporter::ViewportCachedState,
     },
 };
 use tracing::warn;
@@ -29,17 +30,21 @@ use crate::surface::{
     SurfaceInputRect, SurfaceLayerId, SurfaceLayerPlacement, SurfaceWindowGeometry,
 };
 
-use crate::dmabuf::PendingWaylandDmabufUse;
+use crate::dmabuf::{PendingWaylandDmabufUse, ShmDamageRect};
 
 use super::dmabuf::{DmabufReleaseStore, signal_release_point};
 use super::shm::{
-    SurfaceBufferMetadata, checked_buffer_scale, copy_shm_buffer, surface_content_view,
+    SurfaceBufferMetadata, buffer_damage_rects, checked_buffer_scale, copy_shm_buffer,
+    surface_content_view,
 };
 
 #[derive(Debug)]
 pub enum PendingSurfaceBufferContent {
     Retained,
-    ShmPixels(Vec<u8>),
+    ShmPixels {
+        pixels: Vec<u8>,
+        damage: Option<Vec<ShmDamageRect>>,
+    },
     ImportedDmabuf(PendingWaylandDmabufUse),
 }
 
@@ -115,6 +120,7 @@ struct TreeNode {
 struct CommittedNode {
     node: TreeNode,
     assignment: Option<BufferAssignment>,
+    damage: Vec<Damage>,
     release_point: Option<DrmSyncPoint>,
     buffer_scale: i32,
     buffer_transform: wl_output::Transform,
@@ -257,6 +263,7 @@ impl SurfaceTreeState {
                         position,
                     },
                     assignment: current.buffer.take(),
+                    damage: std::mem::take(&mut current.damage),
                     release_point,
                     buffer_scale: current.buffer_scale,
                     buffer_transform: current.buffer_transform,
@@ -392,6 +399,7 @@ impl SurfaceTreeState {
                 let imported = import_buffer(
                     &committed.node.surface,
                     &buffer,
+                    &committed.damage,
                     committed.buffer_scale,
                     committed.buffer_transform,
                     release_point,
@@ -862,6 +870,7 @@ struct ImportedBuffer {
 fn import_buffer(
     surface: &WlSurface,
     buffer: &WlBuffer,
+    damage: &[Damage],
     buffer_scale: i32,
     buffer_transform: wl_output::Transform,
     release_point: Option<DrmSyncPoint>,
@@ -926,11 +935,20 @@ fn import_buffer(
         scale: checked_buffer_scale(buffer_scale)?,
         transform: buffer_transform,
     };
-    let view = with_states(surface, |states| surface_content_view(states, metadata))?;
+    let (view, has_viewport) = with_states(surface, |states| {
+        let view = surface_content_view(states, metadata)?;
+        let viewport = *states.cached_state.get::<ViewportCachedState>().current();
+        let has_viewport = viewport.src.is_some() || viewport.dst.is_some();
+        Ok::<_, anyhow::Error>((view, has_viewport))
+    })?;
+    let damage = buffer_damage_rects(damage, metadata, has_viewport);
     Ok(ImportedBuffer {
         metadata,
         view,
-        content: PendingSurfaceBufferContent::ShmPixels(copied.bgra_pixels),
+        content: PendingSurfaceBufferContent::ShmPixels {
+            pixels: copied.bgra_pixels,
+            damage,
+        },
         opaque: copied.opaque,
     })
 }

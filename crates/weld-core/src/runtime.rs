@@ -99,6 +99,7 @@ pub(crate) fn service_client_adapters(
     if !completed.is_empty() {
         complete_uses(&completed);
     }
+    server.drain_local_dmabuf_releases();
     server.flush_cursor_feedback();
     clients.drain_events(&mut CaptureEventSink { server, events }, invalid_events);
     for invalid in invalid_events.drain(..) {

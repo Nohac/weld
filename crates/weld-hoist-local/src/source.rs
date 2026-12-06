@@ -309,6 +309,7 @@ mod tests {
             Rc::new(weld_core::dmabuf::DirectClientBufferAccess::Shm(
                 weld_core::dmabuf::WaylandShmBuffer {
                     bgra_pixels: vec![1, 2, 3, 4],
+                    damage: None,
                 },
             )),
             |_| {},

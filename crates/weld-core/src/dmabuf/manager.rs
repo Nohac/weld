@@ -251,9 +251,7 @@ impl DmabufContext {
     }
 
     pub(crate) fn release_unrendered(&self, pending: PendingWaylandDmabufUse) {
-        let _ = self
-            .release_sender
-            .send(DmabufEvent::LeaseCompleted(pending.release));
+        self.sources.push_local_release(pending.release);
     }
 
     pub(crate) fn lease_dmabuf(
@@ -269,20 +267,18 @@ impl DmabufContext {
             release,
         } = pending;
         let Some(imported) = self.sources.get(&access.dmabuf) else {
-            let _ = self
-                .release_sender
-                .send(DmabufEvent::LeaseCompleted(release));
+            self.sources.push_local_release(release);
             anyhow::bail!("committed DMA-BUF was not imported during protocol creation");
         };
         access.source = Some(imported);
-        let release_sender = self.release_sender.clone();
+        let local_releases = self.sources.local_releases();
         ClientBufferLease::new(
             ClientBufferId::new(source, buffer_local),
             ClientBufferUseId::new(source, use_local),
             metadata,
             Rc::new(DirectClientBufferAccess::Dmabuf(access)),
             move |_| {
-                let _ = release_sender.send(DmabufEvent::LeaseCompleted(release));
+                local_releases.borrow_mut().push(release);
             },
         )
         .map_err(anyhow::Error::new)
@@ -358,9 +354,14 @@ pub struct DmabufManager {
     queue_family: u32,
     sources: DmabufSourceCache,
     layers: HashMap<SurfaceLayerKey, SurfaceLayerImages>,
+    staged_keys: HashSet<SurfaceLayerKey>,
     superseded: SupersededImports,
     retiring: Vec<DisplayedImage>,
     known_sources: HashMap<ImportId, Rc<ImportedDmabufSource>>,
+    pruned_generation: u64,
+    pending_prune: bool,
+    planned_acquires_set: HashSet<vk::Image>,
+    planned_acquires: Vec<vk::Image>,
     acquired_sources: AcquiredSources,
     pending_leases: PendingGpuLeases,
     completion_sender: mpsc::Sender<CompletionCommand>,
@@ -402,6 +403,7 @@ impl DmabufManager {
                 );
             })
             .context("failed to start DMA-BUF completion worker")?;
+        let pruned_generation = sources.dead_generation();
         Ok(Some(Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -409,9 +411,14 @@ impl DmabufManager {
             queue_family,
             sources,
             layers: HashMap::new(),
+            staged_keys: HashSet::new(),
             superseded: SupersededImports::default(),
             retiring: Vec::new(),
             known_sources: HashMap::new(),
+            pruned_generation,
+            pending_prune: false,
+            planned_acquires_set: HashSet::new(),
+            planned_acquires: Vec::new(),
             acquired_sources: AcquiredSources::default(),
             pending_leases: PendingGpuLeases::default(),
             completion_sender,
@@ -466,6 +473,7 @@ impl DmabufManager {
         }) {
             self.superseded.release(staged.id, staged.lease);
         }
+        self.staged_keys.insert(key);
         Ok(StagedImport {
             id,
             extent,
@@ -491,39 +499,47 @@ impl DmabufManager {
         self.superseded.0.clear();
         self.prune_dead_sources(registry);
 
+        if self.staged_keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let staged = self
-            .layers
-            .iter_mut()
-            .filter_map(|(key, images)| images.staged.take().map(|image| (*key, image)))
+            .staged_keys
+            .drain()
+            .filter_map(|key| {
+                self.layers
+                    .get_mut(&key)
+                    .and_then(|images| images.staged.take().map(|image| (key, image)))
+            })
             .collect::<Vec<_>>();
         if staged.is_empty() {
             return Ok(Vec::new());
         }
 
-        let referenced = staged
+        let (referenced, discarded): (Vec<_>, Vec<_>) = staged
             .into_iter()
-            .partition::<Vec<_>, _>(|(_, staged)| referenced_ids.contains(&staged.id));
-        let (referenced, discarded) = referenced;
-        let discarded = discarded
-            .into_iter()
-            .map(|(_, image)| image)
-            .collect::<Vec<_>>();
-        Self::drop_unacquired_leases(discarded);
-        self.prune_dead_sources(registry);
+            .partition(|(_, staged)| referenced_ids.contains(&staged.id));
+        if !discarded.is_empty() {
+            let discarded = discarded
+                .into_iter()
+                .map(|(_, image)| image)
+                .collect::<Vec<_>>();
+            Self::drop_unacquired_leases(discarded);
+            self.prune_dead_sources(registry);
+        }
         if referenced.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut planned_acquires = HashSet::new();
+        self.planned_acquires_set.clear();
+        self.planned_acquires.clear();
         for (_, staged) in &referenced {
-            let needs_acquire = !self.acquired_sources.contains(staged.source.image)
-                && !planned_acquires.contains(&staged.source.image);
-            if needs_acquire {
-                planned_acquires.insert(staged.source.image);
+            if !self.acquired_sources.contains(staged.source.image)
+                && self.planned_acquires_set.insert(staged.source.image)
+            {
+                self.planned_acquires.push(staged.source.image);
             }
         }
-        let planned_acquires = planned_acquires.into_iter().collect::<Vec<_>>();
-        let acquire_command = match self.external_barrier_command(&planned_acquires, true) {
+        let acquire_command = match self.external_barrier_command(&self.planned_acquires, true) {
             Ok(command) => command,
             Err(error) => {
                 let failed = referenced
@@ -655,6 +671,11 @@ impl DmabufManager {
     }
 
     fn prune_dead_sources(&mut self, registry: &mut impl ImportedImageRegistry) {
+        let generation = self.sources.dead_generation();
+        if !self.pending_prune && self.pruned_generation == generation {
+            return;
+        }
+        self.pruned_generation = generation;
         let retained = self
             .layers
             .values()
@@ -668,13 +689,25 @@ impl DmabufManager {
             .chain(self.superseded.0.iter().copied())
             .chain(self.retiring.iter().map(|image| image.id))
             .collect::<HashSet<_>>();
+        let mut still_retained_dead = false;
         let pruned = self
             .known_sources
             .iter()
             .filter_map(|(&id, source)| {
-                (!source.alive.get() && !retained.contains(&id)).then_some(id)
+                if source.alive.get() {
+                    return None;
+                }
+                if retained.contains(&id) {
+                    still_retained_dead = true;
+                    return None;
+                }
+                Some(id)
             })
             .collect::<Vec<_>>();
+        self.pending_prune = still_retained_dead;
+        if pruned.is_empty() {
+            return;
+        }
         registry.prune(&pruned);
         for id in pruned {
             self.known_sources.remove(&id);
@@ -714,6 +747,7 @@ impl DmabufManager {
     }
 
     fn remove_key(&mut self, key: SurfaceLayerKey) {
+        self.staged_keys.remove(&key);
         let Some(images) = self.layers.remove(&key) else {
             return;
         };
@@ -801,13 +835,12 @@ fn completion_loop(
         if let Err(error) = result {
             warn!(%error, uses = ?work.uses, "DMA-BUF GPU completion wait failed; releasing client buffers during recovery");
         }
-        for use_id in work.uses {
-            if release_sender
-                .send(DmabufEvent::GpuUseCompleted(use_id))
+        if !work.uses.is_empty()
+            && release_sender
+                .send(DmabufEvent::GpuUsesCompleted(work.uses))
                 .is_err()
-            {
-                return;
-            }
+        {
+            return;
         }
     }
 }

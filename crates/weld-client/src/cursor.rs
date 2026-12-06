@@ -29,7 +29,7 @@ impl Default for ClientCursor {
     feature = "serde",
     serde(try_from = "WireCursorImage", into = "WireCursorImage")
 )]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ClientCursorImage {
     width: u16,
     height: u16,

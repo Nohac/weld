@@ -45,10 +45,20 @@ struct NormalizedThemeIcon {
     scale_bits: u64,
 }
 
+const MAX_CACHED_CLIENT_CURSORS: usize = 64;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct NormalizedClientCursor {
+    image: weld_client::ClientCursorImage,
+    logical_size: u32,
+    scale_bits: u64,
+}
+
 #[derive(Debug, Default)]
 struct CursorResourceCache {
     theme_images: HashMap<ThemeIcon, Arc<[Image]>>,
     normalized_named: HashMap<NormalizedThemeIcon, NormalizedCursor>,
+    normalized_client: HashMap<NormalizedClientCursor, NormalizedCursor>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,6 +110,9 @@ impl CursorState {
     }
 
     pub(super) fn set_image(&mut self, image: CursorImage) -> Result<()> {
+        if self.image == image {
+            return Ok(());
+        }
         self.image = image;
         self.rebuild()
     }
@@ -150,13 +163,37 @@ impl CursorState {
         self.normalized = match &self.image {
             CursorImage::Hidden => None,
             CursorImage::Named(icon) => Some(self.normalize_named(*icon)?),
-            CursorImage::Image(image) => Some(normalize_client(
-                image,
-                self.configuration.size(),
-                self.scale,
-            )?),
+            CursorImage::Image(image) => Some(self.normalize_cached_client(image)?),
         };
         Ok(())
+    }
+
+    fn normalize_cached_client(
+        &self,
+        image: &weld_client::ClientCursorImage,
+    ) -> Result<NormalizedCursor> {
+        let key = NormalizedClientCursor {
+            image: image.clone(),
+            logical_size: self.configuration.size(),
+            scale_bits: self.scale.to_bits(),
+        };
+        if let Some(cached) = self
+            .resources
+            .0
+            .borrow()
+            .normalized_client
+            .get(&key)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let normalized = normalize_client(image, self.configuration.size(), self.scale)?;
+        let mut cache = self.resources.0.borrow_mut();
+        if cache.normalized_client.len() >= MAX_CACHED_CLIENT_CURSORS {
+            cache.normalized_client.clear();
+        }
+        cache.normalized_client.insert(key, normalized.clone());
+        Ok(normalized)
     }
 
     fn normalize_named(&mut self, icon: CursorIcon) -> Result<NormalizedCursor> {
@@ -371,5 +408,31 @@ mod tests {
             resample_pixels(&[], 0, 0, 1, 1, CropSource::full(0, 0)).is_err(),
             "an empty client buffer must not reach bilinear coordinate math"
         );
+    }
+
+    #[test]
+    fn client_cursor_rasters_are_cached_per_output_scale() {
+        let resources = CursorResources::default();
+        let mut cursor = CursorState::new(CursorConfiguration::default(), 1.0, resources.clone())
+            .expect("initial cursor");
+        let image = weld_client::ClientCursorImage::new(
+            2,
+            2,
+            (0, 0),
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )
+        .expect("valid client cursor");
+        cursor
+            .set_image(CursorImage::Image(image.clone()))
+            .expect("scale 1.0 client cursor");
+        assert_eq!(resources.0.borrow().normalized_client.len(), 1);
+        let scaled = cursor.with_scale(2.0).expect("scale 2.0 client cursor");
+        assert_eq!(resources.0.borrow().normalized_client.len(), 2);
+        // Switching back to 1.0 hits the shared cache without creating a third entry.
+        let back = scaled.with_scale(1.0).expect("cached 1.0 client cursor");
+        assert_eq!(back.scale, 1.0);
+        assert_eq!(resources.0.borrow().normalized_client.len(), 2);
     }
 }

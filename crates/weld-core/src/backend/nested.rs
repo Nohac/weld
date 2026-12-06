@@ -722,7 +722,9 @@ fn dispatch_timeout(host_work_drained: bool, frame_state: &FrameState, now: Inst
     } else {
         // Nested winit pumps host window/input events in prepare_dispatch rather
         // than via a calloop fd, so cap idle sleeps at one frame interval.
-        frame_state.composition_timeout(now).min(FRAME_INTERVAL)
+        frame_state
+            .composition_timeout(now)
+            .min(crate::runtime::FRAME_INTERVAL)
     }
 }
 

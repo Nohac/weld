@@ -33,6 +33,7 @@ fn layer(
         ClientBufferMetadata::new(Extent::new(2, 2), opaque),
         Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
             bgra_pixels: color.repeat(4),
+            damage: None,
         })),
         |_| {},
     )

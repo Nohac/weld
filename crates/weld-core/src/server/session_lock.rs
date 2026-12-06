@@ -70,7 +70,7 @@ impl LockOutput {
             .retain(|layer, _| snapshot.buffers.iter().any(|buffer| buffer.layer == *layer));
         for buffer in snapshot.buffers {
             match buffer.content {
-                PendingSurfaceBufferContent::ShmPixels(pixels) => {
+                PendingSurfaceBufferContent::ShmPixels { pixels, .. } => {
                     self.images.insert(
                         buffer.layer,
                         Rc::new(LockImage {

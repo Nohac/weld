@@ -99,7 +99,7 @@ use weld_client::{
 
 use crate::{
     OutputId,
-    dmabuf::{DmabufCapabilities, DmabufEvent, DmabufReleaseId, DmabufSourceCache},
+    dmabuf::{DmabufCapabilities, DmabufEvent, DmabufSourceCache},
     input::{KeyboardRepeatMode, LegacyKeyRepeat},
     surface::{SurfaceId, WindowInteractionRequestKind},
 };
@@ -358,15 +358,8 @@ impl ServerState {
 
         loop_handle
             .insert_source(dmabuf_release_source, move |event, _, state| {
-                if let ChannelEvent::Msg(event) = event {
-                    match event {
-                        DmabufEvent::GpuUseCompleted(use_id) => {
-                            state.completed_dmabuf_uses.push(use_id);
-                        }
-                        DmabufEvent::LeaseCompleted(release) => {
-                            state.complete_dmabuf_release(release);
-                        }
-                    }
+                if let ChannelEvent::Msg(DmabufEvent::GpuUsesCompleted(uses)) = event {
+                    state.completed_dmabuf_uses.extend(uses);
                 }
             })
             .map_err(|_| anyhow::anyhow!("failed to register DMA-BUF completion results"))?;
@@ -536,8 +529,12 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn complete_dmabuf_release(&mut self, release: DmabufReleaseId) {
-        self.dmabuf_releases.complete(release);
+    pub(crate) fn drain_local_dmabuf_releases(&mut self) {
+        let releases = self.dmabuf_sources.local_releases();
+        let mut releases = releases.borrow_mut();
+        for release in releases.drain(..) {
+            self.dmabuf_releases.complete(release);
+        }
     }
 
     pub(crate) fn take_completed_dmabuf_uses(&mut self) -> Vec<ClientBufferUseId> {
@@ -549,6 +546,7 @@ impl ServerState {
     }
 
     pub fn flush_clients(&mut self) {
+        self.drain_local_dmabuf_releases();
         self.poll_file_drag();
         self.cleanup_input_bindings();
         self.refresh_pointer_constraints();

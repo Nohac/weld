@@ -262,7 +262,10 @@ impl WaylandClientAdapter {
                     PendingSurfaceBufferContent::Retained => {
                         SurfaceBufferChange::Retained { metadata }
                     }
-                    PendingSurfaceBufferContent::ShmPixels(bgra_pixels) => {
+                    PendingSurfaceBufferContent::ShmPixels {
+                        pixels: bgra_pixels,
+                        damage,
+                    } => {
                         let Some(use_local) = self.allocate_buffer_use() else {
                             accepted = false;
                             warn!(?surface, layer = ?buffer.layer, "discarded SHM content because client-buffer use identity space is exhausted");
@@ -285,6 +288,7 @@ impl WaylandClientAdapter {
                             metadata,
                             Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
                                 bgra_pixels,
+                                damage,
                             })),
                             |_| {},
                         );

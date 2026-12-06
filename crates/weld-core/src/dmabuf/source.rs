@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use ash::vk;
 use smithay::backend::allocator::{Buffer, Fourcc, dmabuf::Dmabuf};
 
-use super::ImportId;
+use super::{DmabufReleaseId, ImportId};
 
 pub(crate) struct ImportedDmabufSource {
     owner: Rc<()>,
@@ -29,6 +29,8 @@ pub(crate) struct DmabufSourceCache {
     max_dimension: u32,
     imported: Rc<RefCell<HashMap<Dmabuf, Rc<ImportedDmabufSource>>>>,
     next_import_id: Rc<Cell<Option<u64>>>,
+    dead_generation: Rc<Cell<u64>>,
+    local_releases: Rc<RefCell<Vec<DmabufReleaseId>>>,
 }
 
 impl DmabufSourceCache {
@@ -39,6 +41,8 @@ impl DmabufSourceCache {
             max_dimension: device.limits().max_texture_dimension_2d,
             imported: Rc::new(RefCell::new(HashMap::new())),
             next_import_id: Rc::new(Cell::new(Some(1))),
+            dead_generation: Rc::new(Cell::new(0)),
+            local_releases: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -50,7 +54,21 @@ impl DmabufSourceCache {
             max_dimension: 0,
             imported: Rc::new(RefCell::new(HashMap::new())),
             next_import_id: Rc::new(Cell::new(Some(1))),
+            dead_generation: Rc::new(Cell::new(0)),
+            local_releases: Rc::new(RefCell::new(Vec::new())),
         }
+    }
+
+    pub(crate) fn dead_generation(&self) -> u64 {
+        self.dead_generation.get()
+    }
+
+    pub(crate) fn local_releases(&self) -> Rc<RefCell<Vec<DmabufReleaseId>>> {
+        Rc::clone(&self.local_releases)
+    }
+
+    pub(crate) fn push_local_release(&self, release: DmabufReleaseId) {
+        self.local_releases.borrow_mut().push(release);
     }
 
     /// Validate and import a protocol buffer before acknowledging its creation.
@@ -181,6 +199,8 @@ impl DmabufSourceCache {
     pub(crate) fn remove(&self, dmabuf: &Dmabuf) {
         if let Some(imported) = self.imported.borrow_mut().remove(dmabuf) {
             imported.alive.set(false);
+            self.dead_generation
+                .set(self.dead_generation.get().wrapping_add(1));
         }
     }
 }
