@@ -514,6 +514,10 @@ pub trait CompositionHost {
     fn has_surface_frame(&self) -> bool;
     fn take_capture_request(&mut self) -> Option<CaptureRequest>;
     fn complete_capture(&mut self, request_id: u64, result: Result<(), String>);
+    /// Reports whether local UI render settlement requires another composition pass.
+    fn take_render_settlement(&mut self) -> bool {
+        false
+    }
 }
 
 /// One owner of policy and optional local composition; never two owners of an app.

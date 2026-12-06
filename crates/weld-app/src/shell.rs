@@ -114,6 +114,7 @@ pub struct AppShell {
     // escalates that frame to a full application update.
     presentation_prepared: bool,
     render_assets_pending: bool,
+    render_settlement_pending: bool,
     last_presentation_report: Option<Instant>,
     diagnostics: HashMap<
         ClientSourceId,
@@ -491,6 +492,7 @@ impl AppShell {
             local_presentation: LocalPresentationState::default(),
             presentation_prepared: false,
             render_assets_pending: false,
+            render_settlement_pending: false,
             last_presentation_report: None,
             diagnostics,
             cursor: CursorHostTracker::default(),
@@ -512,7 +514,9 @@ impl AppShell {
         enqueue_application_input_batch(self.app.world_mut(), &mut self.pending_input);
         set_input_update_time(self.app.world_mut(), input_time);
         let redraw = advance_main_app(&mut self.app, &mut self.redraw_requests);
-        redraw || self.pending_surfaces.has_pending()
+        redraw
+            || self.pending_surfaces.has_pending()
+            || crate::retained_ui::has_pending_text_layout(self.app.world_mut())
     }
 
     fn prepare_presentation(&mut self) -> bool {
@@ -677,6 +681,7 @@ impl AppShell {
             let replaced = false;
             if !replaced {
                 crate::retained_ui::render(&mut self.app)?;
+                self.render_settlement_pending = crate::retained_ui::needs_settlement(&self.app);
             }
         }
         {
@@ -1043,6 +1048,10 @@ impl AppShell {
         complete_capture(self.app.world_mut(), request_id, result);
     }
 
+    pub fn take_render_settlement(&mut self) -> bool {
+        std::mem::take(&mut self.render_settlement_pending)
+    }
+
     /// Waits until all submitted render work has completed.
     ///
     /// Normal compositor operation synchronizes through presentation and
@@ -1279,6 +1288,10 @@ impl CompositionHost for AppShell {
 
     fn complete_capture(&mut self, request_id: u64, result: Result<(), String>) {
         AppShell::complete_capture(self, request_id, result);
+    }
+
+    fn take_render_settlement(&mut self) -> bool {
+        AppShell::take_render_settlement(self)
     }
 }
 
@@ -3761,5 +3774,117 @@ mod tests {
         const TARGET_WIDTH: usize = 64;
         let offset = (16 * TARGET_WIDTH + 16) * 4;
         assert_eq!(&pixels[offset..offset + 4], expected.as_slice());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn retained_ui_restores_image_and_text_after_display_none_toggle_with_settlement() {
+        let (mut shell, _, device, queue) = crate::benchmark::rendering_shell_with_outputs(
+            vec![diagnostic_output(
+                PRIMARY_OUTPUT_ID,
+                LogicalPoint::ZERO,
+                true,
+                0.0,
+            )],
+            |_| {},
+        )
+        .expect("diagnostic GPU shell");
+        let camera = shell.outputs[&PRIMARY_OUTPUT_ID].camera;
+        let icon = shell
+            .app
+            .world_mut()
+            .resource_mut::<bevy::asset::Assets<bevy::image::Image>>()
+            .add(bevy::image::Image::new_fill(
+                wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                wgpu::TextureDimension::D2,
+                &[255, 0, 0, 255],
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                bevy::asset::RenderAssetUsages::RENDER_WORLD,
+            ));
+        let root = shell
+            .app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: bevy::ui::Display::Flex,
+                    width: px(64),
+                    height: px(64),
+                    ..Default::default()
+                },
+                BackgroundColor(Color::srgb(0.0, 0.0, 0.0)),
+                UiTargetCamera(camera),
+            ))
+            .id();
+        shell.app.world_mut().spawn((
+            bevy::ui::widget::ImageNode::new(icon),
+            Node {
+                width: px(24),
+                height: px(24),
+                ..Default::default()
+            },
+            ChildOf(root),
+        ));
+        shell.app.world_mut().spawn((
+            bevy::ui::widget::Text::new("Title"),
+            TextFont::from_font_size(14.0),
+            bevy::text::TextColor(Color::WHITE),
+            ChildOf(root),
+        ));
+        for tick in 0..6 {
+            shell.advance_main(tick);
+            let _ = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        }
+        let baseline = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        assert!(
+            baseline.chunks_exact(4).any(|px| px[0] > 200 && px[1] < 20),
+            "baseline frame should draw the red icon"
+        );
+
+        // Hide the root (workspace switch away) and settle.
+        shell
+            .app
+            .world_mut()
+            .get_mut::<Node>(root)
+            .expect("root")
+            .display = bevy::ui::Display::None;
+        shell.advance_main(6);
+        let _ = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        while shell.take_render_settlement() {
+            let _ = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        }
+
+        // Show the root again (workspace switch back) and advance only what
+        // redraw / render-settlement wakes request.
+        shell
+            .app
+            .world_mut()
+            .get_mut::<Node>(root)
+            .expect("root")
+            .display = bevy::ui::Display::Flex;
+        let mut tick = 7;
+        loop {
+            let redraw = shell.advance_main(tick);
+            tick += 1;
+            let _ = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+            if !redraw {
+                break;
+            }
+            assert!(tick < 20, "redraw loop did not settle");
+        }
+        let mut settlement_steps = 0;
+        while shell.take_render_settlement() {
+            let _ = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+            settlement_steps += 1;
+            assert!(settlement_steps < 10, "render settlement did not converge");
+        }
+        let restored = render_owned_output(&mut shell, &device, &queue, PRIMARY_OUTPUT_ID);
+        assert_eq!(
+            restored, baseline,
+            "restored workspace frame must match baseline icon and text pixels"
+        );
     }
 }

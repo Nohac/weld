@@ -28,12 +28,12 @@ use bevy::{
     },
     shader::Shader,
     sprite::Sprite,
-    text::{Font, TextSpan},
+    text::{ComputedTextBlock, Font, TextSpan},
     ui::{
         BorderColor, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, Node, UiScale,
         widget::ViewportNode,
     },
-    ui_render::{RenderUiSystems, clear_batches},
+    ui_render::{RenderUiSystems, UiBatch, clear_batches},
 };
 
 /// Requests full preparation for custom rendering driven by external state or time.
@@ -126,6 +126,7 @@ pub(crate) fn install(app: &mut App) {
         RenderUiSystems::ExtractCursor,
         RenderUiSystems::ExtractDebug,
         RenderUiSystems::ExtractGradient,
+        RenderUiSystems::ExtractInlineImages,
     ] {
         render_app.configure_sets(ExtractSchedule, set.run_if(needs_preparation));
     }
@@ -300,12 +301,46 @@ fn retain_entities(mut commands: Commands, entities: Query<Entity, With<Temporar
     }
 }
 
+pub(crate) fn has_pending_text_layout(world: &mut World) -> bool {
+    world
+        .query_filtered::<&ComputedTextBlock, bevy::ecs::query::Changed<ComputedTextBlock>>()
+        .iter(world)
+        .any(|block| block.needs_rerender(false, false))
+}
+
+pub(crate) fn needs_settlement(app: &App) -> bool {
+    let Some(render_app) = app.get_sub_app(RenderApp) else {
+        return false;
+    };
+    let world = render_app.world();
+    let Some(state) = world.get_resource::<PreparedUi>() else {
+        return false;
+    };
+    let images_changed = world
+        .get_resource_ref::<RenderAssets<GpuImage>>()
+        .map(|images| images.last_changed())
+        != state.images_tick;
+    let pending_pipeline = world
+        .get_resource::<PipelineCache>()
+        .is_some_and(|cache| cache.waiting_pipelines().next().is_some());
+    state.settling > 0 || images_changed || pending_pipeline
+}
+
 fn retire_entities(world: &mut World) {
     let mut query = world.query_filtered::<Entity, With<RetainedRenderEntity>>();
     let mut entities: Vec<_> = query.iter(world).collect();
     entities.sort_unstable_by_key(|entity| entity.index());
     for entity in entities.into_iter().rev() {
         world.despawn(entity);
+    }
+    // Persistent Bevy 0.20 ExtractedUiNodes entities carry UiBatch across
+    // retained frames while clear_batches is suppressed. Strip stale batches
+    // before every rebuild so shifted batch boundaries cannot leave orphan
+    // UiBatch components behind.
+    let mut batches = world.query_filtered::<Entity, With<UiBatch>>();
+    let batched: Vec<_> = batches.iter(world).collect();
+    for entity in batched {
+        world.entity_mut(entity).remove::<UiBatch>();
     }
 }
 
@@ -475,7 +510,12 @@ mod tests {
     fn retired_batches_leave_persistent_entities_alive() {
         let mut world = World::new();
         let transient = world.spawn(TemporaryRenderEntity::default()).id();
-        let persistent = world.spawn_empty().id();
+        let persistent = world
+            .spawn(UiBatch {
+                range: 0..6,
+                image: Default::default(),
+            })
+            .id();
         let mut schedule = Schedule::default();
         schedule.add_systems(retain_entities);
         schedule.run(&mut world);
@@ -484,5 +524,23 @@ mod tests {
         retire_entities(&mut world);
         assert!(world.get_entity(transient).is_err());
         assert!(world.get_entity(persistent).is_ok());
+        assert!(
+            world.get::<UiBatch>(persistent).is_none(),
+            "rebuilds must strip stale UiBatch from persistent ExtractedUiNodes entities"
+        );
+    }
+
+    #[test]
+    fn detects_pending_text_layout_retries() {
+        let mut world = World::new();
+        assert!(!has_pending_text_layout(&mut world));
+        // Newly spawned ComputedTextBlock defaults to needs_rerender = true.
+        world.spawn(ComputedTextBlock::default());
+        assert!(has_pending_text_layout(&mut world));
+        world.clear_trackers();
+        assert!(
+            !has_pending_text_layout(&mut world),
+            "unchanged failed text must not spin forever"
+        );
     }
 }

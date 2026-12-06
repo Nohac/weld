@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use anyhow::{Context, Result, ensure};
 use bevy::{
-    asset::{AssetId, AssetLoader, LoadContext, RenderAssetUsages, io::Reader},
+    asset::{AssetEventSystems, AssetId, AssetLoader, LoadContext, RenderAssetUsages, io::Reader},
+    ecs::{message::Messages, system::SystemParam},
     image::TRANSPARENT_IMAGE_HANDLE,
     prelude::{
         App, Asset, AssetApp, AssetEvent, Assets, Component, ComputedNode,
@@ -20,6 +21,7 @@ use bevy::{
         ContentSize, NodeMeasure, UiSystems,
         widget::{ImageMeasure, update_image_content_size_system},
     },
+    window::RequestRedraw,
 };
 use resvg::{
     tiny_skia::{Pixmap, Transform},
@@ -146,7 +148,9 @@ impl Plugin for SvgPlugin {
                     measure_svgs
                         .in_set(UiSystems::Content)
                         .after(update_image_content_size_system),
-                    rasterize_svgs.after(UiSystems::Layout),
+                    rasterize_svgs
+                        .after(UiSystems::Layout)
+                        .before(AssetEventSystems),
                 ),
             );
     }
@@ -180,54 +184,88 @@ fn measure_svgs(assets: Res<Assets<Svg>>, mut nodes: SvgMeasurements) {
     }
 }
 
+#[derive(Default)]
+struct RasterSweep {
+    active: HashSet<RasterKey>,
+    retained_images: HashSet<AssetId<Image>>,
+}
+
+#[derive(SystemParam)]
+struct RasterResources<'w, 's> {
+    assets: Res<'w, Assets<Svg>>,
+    events: MessageReader<'w, 's, AssetEvent<Svg>>,
+    images: ResMut<'w, Assets<Image>>,
+    cache: ResMut<'w, SvgRasters>,
+    device: Option<Res<'w, RenderDevice>>,
+    redraw: Option<ResMut<'w, Messages<RequestRedraw>>>,
+}
+
 fn rasterize_svgs(
-    assets: Res<Assets<Svg>>,
-    mut events: MessageReader<AssetEvent<Svg>>,
-    mut images: ResMut<Assets<Image>>,
-    mut cache: ResMut<SvgRasters>,
+    mut resources: RasterResources,
     mut nodes: Query<(&SvgImage, &ComputedNode, &mut ImageNode)>,
-    mut active: Local<HashSet<RasterKey>>,
-    device: Option<Res<RenderDevice>>,
+    mut sweep: Local<RasterSweep>,
 ) {
-    let max_dimension = device
+    let max_dimension = resources
+        .device
         .as_ref()
         .map_or(u32::MAX, |device| device.limits().max_texture_dimension_2d);
-    for event in events.read() {
+    for event in resources.events.read() {
         if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = event {
-            cache.0.retain(|(asset, _), _| asset != id);
+            resources.cache.0.retain(|(asset, _), _| asset != id);
         }
     }
-    active.clear();
+    sweep.active.clear();
+    sweep.retained_images.clear();
+    let mut changed = false;
     for (handle, node, mut image) in &mut nodes {
-        let Some(svg) = assets.get(&handle.0) else {
+        let Some(svg) = resources.assets.get(&handle.0) else {
             if image.image != TRANSPARENT_IMAGE_HANDLE {
                 image.image = TRANSPARENT_IMAGE_HANDLE;
+                changed = true;
             }
             continue;
         };
         let size = node.size();
         if !size.is_finite() || size.min_element() <= 0.0 {
+            // Preserve the cached raster while a node is hidden (e.g. Display::None
+            // on an inactive workspace) so switching back avoids re-rasterizing and
+            // re-uploading GPU textures.
+            if image.image.id() != TRANSPARENT_IMAGE_HANDLE.id() {
+                sweep.retained_images.insert(image.image.id());
+            }
             continue;
         }
         let extent = size.round().as_uvec2().max(UVec2::ONE);
         let key = (handle.0.id(), extent);
-        active.insert(key);
-        let raster = match cache.0.entry(key) {
+        sweep.active.insert(key);
+        let raster = match resources.cache.0.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(match svg.rasterize(extent, max_dimension) {
-                Ok(raster) => Some(images.add(raster)),
-                Err(error) => {
-                    tracing::warn!(asset = ?key.0, ?extent, %error, "SVG rasterization failed");
-                    None
-                }
-            }),
+            Entry::Vacant(entry) => {
+                changed = true;
+                entry.insert(match svg.rasterize(extent, max_dimension) {
+                    Ok(raster) => Some(resources.images.add(raster)),
+                    Err(error) => {
+                        tracing::warn!(asset = ?key.0, ?extent, %error, "SVG rasterization failed");
+                        None
+                    }
+                })
+            }
         };
         let expected = raster.clone().unwrap_or(TRANSPARENT_IMAGE_HANDLE);
         if image.image != expected {
             image.image = expected;
+            changed = true;
         }
     }
-    cache.0.retain(|key, _| active.contains(key));
+    resources.cache.0.retain(|key, raster| {
+        sweep.active.contains(key)
+            || raster
+                .as_ref()
+                .is_some_and(|handle| sweep.retained_images.contains(&handle.id()))
+    });
+    if changed && let Some(redraw) = resources.redraw.as_mut() {
+        redraw.write(RequestRedraw);
+    }
 }
 
 #[cfg(test)]
@@ -334,5 +372,93 @@ mod tests {
         app.world_mut().despawn(second);
         app.update();
         assert!(app.world().resource::<SvgRasters>().0.is_empty());
+    }
+
+    #[test]
+    fn hidden_nodes_preserve_cached_rasters_and_rasterize_requests_redraw() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Svg>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<SvgRasters>()
+            .add_message::<AssetEvent<Svg>>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, rasterize_svgs);
+        let asset = app
+            .world_mut()
+            .resource_mut::<Assets<Svg>>()
+            .add(Svg::parse(ART).expect("SVG"));
+        let entity = app
+            .world_mut()
+            .spawn((
+                SvgImage(asset),
+                ComputedNode {
+                    size: Vec2::new(24., 12.),
+                    ..Default::default()
+                },
+            ))
+            .id();
+        app.update();
+        let initial = app
+            .world()
+            .get::<ImageNode>(entity)
+            .expect("image")
+            .image
+            .clone();
+        assert!(!app.world().resource::<Messages<RequestRedraw>>().is_empty());
+        app.world_mut()
+            .resource_mut::<Messages<RequestRedraw>>()
+            .clear();
+
+        // Simulate Display::None on an inactive workspace (zero laid-out size).
+        app.world_mut()
+            .get_mut::<ComputedNode>(entity)
+            .expect("layout")
+            .size = Vec2::ZERO;
+        app.update();
+        assert_eq!(app.world().resource::<SvgRasters>().0.len(), 1);
+        assert!(app.world().resource::<Messages<RequestRedraw>>().is_empty());
+
+        // Switching back reuses the cached raster without allocating a new Image.
+        app.world_mut()
+            .get_mut::<ComputedNode>(entity)
+            .expect("layout")
+            .size = Vec2::new(24., 12.);
+        app.update();
+        assert_eq!(
+            app.world().get::<ImageNode>(entity).expect("image").image,
+            initial
+        );
+        assert!(app.world().resource::<Messages<RequestRedraw>>().is_empty());
+    }
+
+    #[test]
+    fn svg_plugin_flushes_image_asset_events_in_same_update() {
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::app::TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            SvgPlugin,
+        ));
+        app.init_asset::<Image>();
+        let asset = app
+            .world_mut()
+            .resource_mut::<Assets<Svg>>()
+            .add(Svg::parse(ART).expect("SVG"));
+        app.world_mut().spawn((
+            SvgImage(asset),
+            ComputedNode {
+                size: Vec2::new(16., 16.),
+                ..Default::default()
+            },
+        ));
+        app.update();
+        let events = app.world().resource::<Messages<AssetEvent<Image>>>();
+        let mut cursor = events.get_cursor();
+        assert!(
+            cursor
+                .read(events)
+                .any(|event| matches!(event, AssetEvent::Added { .. })),
+            "rasterize_svgs must run before AssetEventSystems so GpuImage extraction sees the raster in the same frame"
+        );
     }
 }

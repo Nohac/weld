@@ -401,6 +401,12 @@ impl<Event: 'static> NativeRuntime<Event> {
                 if !driver.present(&mut self.state, app, frame)? {
                     break;
                 }
+                if app
+                    .composition()
+                    .is_some_and(crate::host::CompositionHost::take_render_settlement)
+                {
+                    driver.client_demand(CompositionDemand::Content);
+                }
             } else {
                 let now = Instant::now();
                 if let Some(app) = integration.application()
