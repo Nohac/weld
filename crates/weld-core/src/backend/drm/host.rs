@@ -551,7 +551,8 @@ impl NativeDriver<HostEvent> for DrmDriver {
                     self.libinput_context
                         .resume()
                         .map_err(|_| anyhow!("failed to resume libinput after VT activation"))?;
-                    self.desktop.activate()?;
+                    let releases = self.desktop.activate()?;
+                    state.data.server.complete_scanout_releases(releases);
                     state.data.server.reapply_gamma();
                     self.presentation_schedule.activate_all();
                     self.target = SessionTarget::ActivePhysical;
@@ -586,14 +587,14 @@ impl NativeDriver<HostEvent> for DrmDriver {
                             .get(&output)
                             .map(|previous| vblank_at.saturating_duration_since(*previous));
                         self.presentation_schedule
-                            .retired(output, retired.deferred_present);
+                            .retired(output, retired.deferred_present.into_demand());
                         match self.target {
                             SessionTarget::ActivePhysical => {
                                 self.frame_state.physical_frame_retired();
                             }
                             SessionTarget::InactiveOwned => self.frame_state.presented(),
                         }
-                        if retired.deferred_present {
+                        if retired.deferred_present.is_pending() {
                             self.frame_state.request_present();
                         }
                         tracing::trace!(
@@ -602,7 +603,7 @@ impl NativeDriver<HostEvent> for DrmDriver {
                             ?sequence,
                             ?sequence_delta,
                             wall_interval_micros = ?wall_interval.map(|interval| interval.as_micros()),
-                            deferred_present = retired.deferred_present,
+                            deferred_present = ?retired.deferred_present,
                             "retired physical frame"
                         );
                         self.output_vblank_at.insert(output, vblank_at);

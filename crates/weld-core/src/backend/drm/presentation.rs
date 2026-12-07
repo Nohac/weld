@@ -34,6 +34,7 @@ use super::{
     renderer::{
         BatchFinish, CompositionElement, DrmRenderState, DrmRenderer, OutputElement, ScanoutSlot,
     },
+    schedule::OutputDemand,
 };
 
 pub(super) struct FrameDelivery<'a> {
@@ -42,65 +43,297 @@ pub(super) struct FrameDelivery<'a> {
     pub capture_worker: &'a crate::renderer::capture_task::CaptureWorker,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FrameAdmission {
-    Idle,
-    Queued {
-        presentation_id: Option<u64>,
-        deferred_present: bool,
-    },
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum DeferredPresent {
+    #[default]
+    None,
+    Pending,
+}
+
+impl DeferredPresent {
+    pub(super) const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub(super) const fn into_demand(self) -> OutputDemand {
+        match self {
+            Self::None => OutputDemand::Clean,
+            Self::Pending => OutputDemand::PresentOnly,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RetiredFrame {
     pub(super) lock_generation: Option<u64>,
     pub(super) presentation_id: Option<u64>,
-    pub(super) deferred_present: bool,
+    pub(super) deferred_present: DeferredPresent,
 }
 
-impl FrameAdmission {
-    const fn is_idle(self) -> bool {
-        matches!(self, Self::Idle)
-    }
-
-    fn queue(
-        &mut self,
+enum FlipState {
+    Idle,
+    InFlight {
         presentation_id: Option<u64>,
-        output: OutputId,
-        callbacks: &mut CallbackLedger,
-    ) -> Vec<u64> {
-        *self = Self::Queued {
-            presentation_id,
-            deferred_present: false,
-        };
-        // Successful submission opens the client's next draw opportunity while
-        // this physical frame remains admitted until its page-flip completes.
-        presentation_id.map_or_else(Vec::new, |id| callbacks.retire(id, output))
-    }
+        deferred: DeferredPresent,
+        queued_scanout_release: Option<DmabufReleaseId>,
+        feedback: Option<crate::server::presentation_time::OutputFeedback>,
+    },
+}
 
-    fn defer_present(&mut self) {
-        if let Self::Queued {
-            deferred_present, ..
-        } = self
-        {
-            *deferred_present = true;
+enum OutputLifecycle {
+    Active {
+        generation: u64,
+        active_scanout_release: Option<DmabufReleaseId>,
+        active_overlay: Option<(SurfaceId, SurfaceLayerId)>,
+        flip: FlipState,
+    },
+    Unavailable,
+}
+
+enum OutputLifecycleEvent {
+    DeferPresent,
+    QueueFrame {
+        presentation_id: Option<u64>,
+        queued_scanout_release: Option<DmabufReleaseId>,
+        feedback: Option<crate::server::presentation_time::OutputFeedback>,
+    },
+    RetireFrame {
+        submitted_generation: u64,
+        lock_generation: Option<u64>,
+    },
+    SetActiveOverlay(Option<(SurfaceId, SurfaceLayerId)>),
+    Pause,
+    Activate,
+    MarkUnavailable,
+}
+
+enum OutputLifecycleEffect {
+    None,
+    Queued {
+        stale_release: Option<DmabufReleaseId>,
+    },
+    Retired {
+        frame: RetiredFrame,
+        retired_scanout_release: Option<DmabufReleaseId>,
+        feedback: Option<crate::server::presentation_time::OutputFeedback>,
+    },
+    Releases(Vec<DmabufReleaseId>),
+}
+
+impl OutputLifecycle {
+    const fn new() -> Self {
+        Self::Active {
+            generation: 0,
+            active_scanout_release: None,
+            active_overlay: None,
+            flip: FlipState::Idle,
         }
     }
 
-    fn retire(&mut self) -> Option<RetiredFrame> {
-        let Self::Queued {
-            presentation_id,
-            deferred_present,
-        } = std::mem::replace(self, Self::Idle)
-        else {
-            return None;
-        };
-        Some(RetiredFrame {
-            lock_generation: None,
-            presentation_id,
-            deferred_present,
-        })
+    const fn is_available(&self) -> bool {
+        matches!(self, Self::Active { .. })
     }
+
+    const fn is_idle(&self) -> bool {
+        matches!(
+            self,
+            Self::Active {
+                flip: FlipState::Idle,
+                ..
+            }
+        )
+    }
+
+    const fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Active { generation, .. } => Some(*generation),
+            Self::Unavailable => None,
+        }
+    }
+
+    const fn active_overlay(&self) -> Option<(SurfaceId, SurfaceLayerId)> {
+        match self {
+            Self::Active { active_overlay, .. } => *active_overlay,
+            Self::Unavailable => None,
+        }
+    }
+
+    fn apply(&mut self, event: OutputLifecycleEvent) -> OutputLifecycleEffect {
+        match (self, event) {
+            (Self::Unavailable, _) => OutputLifecycleEffect::None,
+            (state, OutputLifecycleEvent::MarkUnavailable) => {
+                let previous = std::mem::replace(state, Self::Unavailable);
+                let mut releases = Vec::new();
+                if let Self::Active {
+                    active_scanout_release,
+                    flip,
+                    ..
+                } = previous
+                {
+                    if let FlipState::InFlight {
+                        queued_scanout_release,
+                        ..
+                    } = flip
+                    {
+                        releases.extend(queued_scanout_release);
+                    }
+                    releases.extend(active_scanout_release);
+                }
+                OutputLifecycleEffect::Releases(releases)
+            }
+            (
+                Self::Active {
+                    flip: FlipState::InFlight { deferred, .. },
+                    ..
+                },
+                OutputLifecycleEvent::DeferPresent,
+            ) => {
+                *deferred = DeferredPresent::Pending;
+                OutputLifecycleEffect::None
+            }
+            (
+                Self::Active {
+                    flip: FlipState::Idle,
+                    ..
+                },
+                OutputLifecycleEvent::DeferPresent,
+            ) => OutputLifecycleEffect::None,
+            (
+                Self::Active { flip, .. },
+                OutputLifecycleEvent::QueueFrame {
+                    presentation_id,
+                    queued_scanout_release,
+                    feedback,
+                },
+            ) => {
+                let previous = std::mem::replace(
+                    flip,
+                    FlipState::InFlight {
+                        presentation_id,
+                        deferred: DeferredPresent::None,
+                        queued_scanout_release,
+                        feedback,
+                    },
+                );
+                let stale_release = match previous {
+                    FlipState::Idle => None,
+                    FlipState::InFlight {
+                        queued_scanout_release,
+                        ..
+                    } => queued_scanout_release,
+                };
+                OutputLifecycleEffect::Queued { stale_release }
+            }
+            (
+                Self::Active {
+                    generation,
+                    active_scanout_release,
+                    flip,
+                    ..
+                },
+                OutputLifecycleEvent::RetireFrame {
+                    submitted_generation,
+                    lock_generation,
+                },
+            ) => {
+                // A delayed pre-suspend flip must leave the resumed frame's admission
+                // and feedback intact while Smithay advances its scanout queue.
+                if *generation != submitted_generation {
+                    return OutputLifecycleEffect::None;
+                }
+                let previous = std::mem::replace(flip, FlipState::Idle);
+                match previous {
+                    FlipState::InFlight {
+                        presentation_id,
+                        deferred,
+                        queued_scanout_release,
+                        feedback,
+                    } => {
+                        let retired_scanout_release =
+                            std::mem::replace(active_scanout_release, queued_scanout_release);
+                        OutputLifecycleEffect::Retired {
+                            frame: RetiredFrame {
+                                lock_generation,
+                                presentation_id,
+                                deferred_present: deferred,
+                            },
+                            retired_scanout_release,
+                            feedback,
+                        }
+                    }
+                    FlipState::Idle => {
+                        let retired_scanout_release = active_scanout_release.take();
+                        OutputLifecycleEffect::Retired {
+                            frame: RetiredFrame {
+                                lock_generation,
+                                presentation_id: None,
+                                deferred_present: DeferredPresent::None,
+                            },
+                            retired_scanout_release,
+                            feedback: None,
+                        }
+                    }
+                }
+            }
+            (
+                Self::Active { active_overlay, .. },
+                OutputLifecycleEvent::SetActiveOverlay(overlay),
+            ) => {
+                *active_overlay = overlay;
+                OutputLifecycleEffect::None
+            }
+            (
+                Self::Active {
+                    active_scanout_release,
+                    active_overlay,
+                    flip,
+                    ..
+                },
+                OutputLifecycleEvent::Pause,
+            ) => {
+                *active_overlay = None;
+                let mut releases = Vec::new();
+                if let FlipState::InFlight {
+                    queued_scanout_release,
+                    feedback,
+                    ..
+                } = flip
+                {
+                    *feedback = None;
+                    releases.extend(queued_scanout_release.take());
+                }
+                releases.extend(active_scanout_release.take());
+                OutputLifecycleEffect::Releases(releases)
+            }
+            (
+                Self::Active {
+                    generation, flip, ..
+                },
+                OutputLifecycleEvent::Activate,
+            ) => {
+                *generation = generation.wrapping_add(1);
+                let mut releases = Vec::new();
+                if let FlipState::InFlight {
+                    queued_scanout_release,
+                    ..
+                } = std::mem::replace(flip, FlipState::Idle)
+                {
+                    releases.extend(queued_scanout_release);
+                }
+                OutputLifecycleEffect::Releases(releases)
+            }
+        }
+    }
+}
+
+fn complete_queued_callbacks(
+    presentation_id: Option<u64>,
+    output: OutputId,
+    callbacks: &mut CallbackLedger,
+) -> Vec<u64> {
+    // Successful submission opens the client's next draw opportunity while
+    // this physical frame remains admitted until its page-flip completes.
+    presentation_id.map_or_else(Vec::new, |id| callbacks.retire(id, output))
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -113,8 +346,6 @@ pub(super) struct PhysicalRenderOutcome {
 }
 
 struct PhysicalOutputState {
-    generation: u64,
-    feedback: Option<crate::server::presentation_time::OutputFeedback>,
     frame_interval: Duration,
     id: OutputId,
     crtc: crtc::Handle,
@@ -122,15 +353,22 @@ struct PhysicalOutputState {
     gamma: Option<super::gamma::GammaDevice>,
     composition: CompositionElement,
     scanout: ScanoutSlot,
-    active_scanout_release: Option<DmabufReleaseId>,
-    queued_scanout_release: Option<DmabufReleaseId>,
-    active_overlay: Option<(SurfaceId, SurfaceLayerId)>,
     cursor: CursorState,
-    admission: FrameAdmission,
+    lifecycle: OutputLifecycle,
     logical_origin: crate::surface::LogicalPoint,
     extent: crate::surface::Extent,
     scale: OutputScale,
-    available: bool,
+}
+
+impl PhysicalOutputState {
+    fn disable(&mut self, releases: &mut Vec<DmabufReleaseId>) {
+        self.scanout.clear();
+        if let OutputLifecycleEffect::Releases(output_releases) =
+            self.lifecycle.apply(OutputLifecycleEvent::MarkUnavailable)
+        {
+            releases.extend(output_releases);
+        }
+    }
 }
 
 pub(super) struct PhysicalDesktop {
@@ -189,27 +427,21 @@ impl PhysicalDesktop {
                 });
             outputs.push(PhysicalOutputState {
                 gamma,
-                generation: 0,
-                feedback: None,
                 frame_interval: selected.configuration.presentation_rate().interval(),
                 id: selected.id,
                 crtc: selected.crtc,
                 output,
                 composition: CompositionElement::new(selected.id, selected.configuration.extent())?,
                 scanout: ScanoutSlot::new(),
-                active_scanout_release: None,
-                queued_scanout_release: None,
-                active_overlay: None,
                 cursor: CursorState::new(
                     CursorConfiguration::default(),
                     selected.configuration.scale().value(),
                     cursor_resources.clone(),
                 )?,
-                admission: FrameAdmission::Idle,
+                lifecycle: OutputLifecycle::new(),
                 logical_origin: selected.configuration.position(),
                 extent: selected.configuration.extent(),
                 scale: selected.configuration.scale(),
-                available: true,
             });
         }
         if let Some(first) = selected_outputs.first() {
@@ -243,7 +475,7 @@ impl PhysicalDesktop {
 
     pub(super) fn service_gamma(&mut self, server: &mut ServerState) {
         for output in &mut self.outputs {
-            if !output.available {
+            if !output.lifecycle.is_available() {
                 server.remove_gamma_output(output.id);
                 if let Some(gamma) = output.gamma.take()
                     && let Err(error) = gamma.apply(None)
@@ -252,7 +484,7 @@ impl PhysicalDesktop {
                 }
                 continue;
             }
-            if !output.admission.is_idle() {
+            if !output.lifecycle.is_idle() {
                 continue;
             }
             let Some(gamma) = &output.gamma else {
@@ -293,7 +525,8 @@ impl PhysicalDesktop {
         for output in &mut self.outputs {
             let overlay_only = sole_committed.is_some_and(|surface| {
                 output
-                    .active_overlay
+                    .lifecycle
+                    .active_overlay()
                     .is_some_and(|(overlay_surface, _)| overlay_surface == surface)
             });
             if !overlay_only {
@@ -305,7 +538,7 @@ impl PhysicalDesktop {
     pub(super) fn unavailable_output_ids(&self) -> impl Iterator<Item = OutputId> + '_ {
         self.outputs
             .iter()
-            .filter(|output| !output.available)
+            .filter(|output| !output.lifecycle.is_available())
             .map(|output| output.id)
     }
 
@@ -398,12 +631,14 @@ impl PhysicalDesktop {
             let Some(index) = self
                 .outputs
                 .iter()
-                .position(|output| output.id == *output_id && output.available)
+                .position(|output| output.id == *output_id && output.lifecycle.is_available())
             else {
                 continue;
             };
-            if !self.outputs[index].admission.is_idle() {
-                self.outputs[index].admission.defer_present();
+            if !self.outputs[index].lifecycle.is_idle() {
+                self.outputs[index]
+                    .lifecycle
+                    .apply(OutputLifecycleEvent::DeferPresent);
                 outcome.busy.push(*output_id);
             } else {
                 indices.push(index);
@@ -431,9 +666,19 @@ impl PhysicalDesktop {
                 })
             })
             .collect::<Vec<_>>();
-        let prepared = match self.prepare_outputs(&indices, &scanouts, lock_generation.is_some()) {
-            PrepareBatch::Ready(prepared) => prepared,
+        let mut failed_releases = Vec::new();
+        let prepared = match self.prepare_outputs(
+            &indices,
+            &scanouts,
+            lock_generation.is_some(),
+            &mut failed_releases,
+        ) {
+            PrepareBatch::Ready(prepared) => {
+                server.complete_scanout_releases(failed_releases);
+                prepared
+            }
             PrepareBatch::Inactive => {
+                server.complete_scanout_releases(failed_releases);
                 self.render_state.abort_batch();
                 outcome.inactive = true;
                 return Ok(outcome);
@@ -502,26 +747,31 @@ impl PhysicalDesktop {
             {
                 feedback.insert(output.id, batch);
             }
+            let Some(generation) = output.lifecycle.generation() else {
+                continue;
+            };
             let queued_release = frame
                 .direct_scanout
                 .as_ref()
                 .and_then(|active| server.register_scanout_use(&active.buffer));
             match output.output.queue_frame(SubmittedFrame {
-                generation: output.generation,
+                generation,
                 presentation_id,
                 lock_generation: lock_generation
                     .filter(|_| self.render_state.composition_drawn(output.id)),
             }) {
                 Ok(()) => {
-                    if let Some(stale) =
-                        std::mem::replace(&mut output.queued_scanout_release, queued_release)
+                    if let OutputLifecycleEffect::Queued { stale_release } =
+                        output.lifecycle.apply(OutputLifecycleEvent::QueueFrame {
+                            presentation_id,
+                            queued_scanout_release: queued_release,
+                            feedback: feedback.remove(&output.id),
+                        })
                     {
-                        server.complete_scanout_releases([stale]);
+                        server.complete_scanout_releases(stale_release);
                     }
-                    output.feedback = feedback.remove(&output.id);
-                    let completed = output
-                        .admission
-                        .queue(presentation_id, output.id, callbacks);
+                    let completed =
+                        complete_queued_callbacks(presentation_id, output.id, callbacks);
                     complete_callback_batches(server, completed);
                     outcome.queued.push(output.id);
                     tracing::trace!(
@@ -552,11 +802,9 @@ impl PhysicalDesktop {
                 }
                 Err(error) => {
                     server.complete_scanout_releases(queued_release);
-                    server.complete_scanout_releases(output.queued_scanout_release.take());
-                    server.complete_scanout_releases(output.active_scanout_release.take());
-                    output.active_overlay = None;
-                    output.scanout.clear();
-                    output.available = false;
+                    let mut failed_releases = Vec::new();
+                    output.disable(&mut failed_releases);
+                    server.complete_scanout_releases(failed_releases);
                     let completed = callbacks.remove_output(output.id);
                     complete_callback_batches(server, completed);
                     warn!(output = ?output.id, ?error, "disabled a failed physical output");
@@ -571,6 +819,7 @@ impl PhysicalDesktop {
         indices: &[usize],
         scanouts: &[Option<ResolvedScanout>],
         locked: bool,
+        failed_releases: &mut Vec<DmabufReleaseId>,
     ) -> PrepareBatch {
         let mut prepared = Vec::with_capacity(indices.len());
         for (&index, resolved_scanout) in indices.iter().zip(scanouts) {
@@ -583,7 +832,7 @@ impl PhysicalDesktop {
             } {
                 Ok(cursor) => cursor,
                 Err(error) => {
-                    output.available = false;
+                    output.disable(failed_releases);
                     warn!(output = ?output.id, %error, "disabled output after cursor import failed");
                     continue;
                 }
@@ -633,7 +882,7 @@ impl PhysicalDesktop {
                     DrmError::DeviceInactive,
                 ))) => return PrepareBatch::Inactive,
                 Err(error) => {
-                    output.available = false;
+                    output.disable(failed_releases);
                     warn!(output = ?output.id, ?error, "disabled a failed physical output");
                     continue;
                 }
@@ -643,7 +892,7 @@ impl PhysicalDesktop {
                 && let PrimaryPlaneElement::Swapchain(primary) = &result.primary_element
                 && let Err(error) = primary.sync.wait()
             {
-                output.available = false;
+                output.disable(failed_releases);
                 warn!(output = ?output.id, %error, "disabled output after render synchronization failed");
                 continue;
             }
@@ -661,13 +910,16 @@ impl PhysicalDesktop {
             } else {
                 None
             };
-            output.active_overlay = if overlay_scanout {
+            let next_overlay = if overlay_scanout {
                 resolved_scanout
                     .as_ref()
                     .map(|resolved| (resolved.candidate.surface, resolved.candidate.layer))
             } else {
                 None
             };
+            output
+                .lifecycle
+                .apply(OutputLifecycleEvent::SetActiveOverlay(next_overlay));
             prepared.push(PreparedOutput {
                 index,
                 empty: result.is_empty,
@@ -697,61 +949,64 @@ impl PhysicalDesktop {
         let Some(submitted) = submitted else {
             return Ok(None);
         };
-        // A delayed pre-suspend flip must leave the resumed frame's admission
-        // and feedback intact while Smithay advances its scanout queue.
-        if submitted.generation != output.generation {
+        let OutputLifecycleEffect::Retired {
+            frame,
+            retired_scanout_release,
+            feedback,
+        } = output.lifecycle.apply(OutputLifecycleEvent::RetireFrame {
+            submitted_generation: submitted.generation,
+            lock_generation: submitted.lock_generation,
+        })
+        else {
             return Ok(None);
-        }
-        let retired_scanout = output.active_scanout_release.take();
-        output.active_scanout_release = output.queued_scanout_release.take();
-        server.complete_scanout_releases(retired_scanout);
-        if let Some(feedback) = output.feedback.take() {
+        };
+        server.complete_scanout_releases(retired_scanout_release);
+        if let Some(feedback) = feedback {
             feedback.presented(crate::server::presentation_time::PresentationTiming::drm(
                 metadata,
                 output.frame_interval,
             ));
         }
-        let mut admission = output.admission.retire().unwrap_or(RetiredFrame {
-            lock_generation: None,
-            presentation_id: None,
-            deferred_present: false,
-        });
-        admission.lock_generation = submitted.lock_generation;
-        if submitted.presentation_id != admission.presentation_id {
+        if submitted.presentation_id != frame.presentation_id {
             warn!(
                 output = ?output.id,
-                queued = ?admission.presentation_id,
+                queued = ?frame.presentation_id,
                 submitted = ?submitted.presentation_id,
                 "physical frame callback identity diverged"
             );
         }
-        Ok(Some((output.id, admission)))
+        Ok(Some((output.id, frame)))
     }
 
     pub(super) fn pause(&mut self) -> Vec<DmabufReleaseId> {
         let mut releases = Vec::new();
         for output in &mut self.outputs {
-            output.feedback = None;
-            output.active_overlay = None;
             output.scanout.clear();
-            releases.extend(output.queued_scanout_release.take());
-            releases.extend(output.active_scanout_release.take());
+            if let OutputLifecycleEffect::Releases(output_releases) =
+                output.lifecycle.apply(OutputLifecycleEvent::Pause)
+            {
+                releases.extend(output_releases);
+            }
         }
         self.manager.pause();
         releases
     }
 
-    pub(super) fn activate(&mut self) -> Result<()> {
+    pub(super) fn activate(&mut self) -> Result<Vec<DmabufReleaseId>> {
         self.manager
             .lock()
             .activate(true)
             .context("failed to reactivate the Smithay DRM output manager")?;
+        let mut releases = Vec::new();
         for output in &mut self.outputs {
-            output.admission.retire();
-            output.generation = output.generation.wrapping_add(1);
+            if let OutputLifecycleEffect::Releases(output_releases) =
+                output.lifecycle.apply(OutputLifecycleEvent::Activate)
+            {
+                releases.extend(output_releases);
+            }
             output.composition.mark_dirty();
         }
-        Ok(())
+        Ok(releases)
     }
 
     pub(super) fn capture_protocol_output(
@@ -845,8 +1100,9 @@ enum PrepareBatch {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallbackLedger, FrameAdmission, FrameFlags, OutputId, RetiredFrame, ScanoutMode,
-        frame_flags_for_scanout,
+        CallbackLedger, DeferredPresent, DmabufReleaseId, FrameFlags, OutputId, OutputLifecycle,
+        OutputLifecycleEffect, OutputLifecycleEvent, RetiredFrame, ScanoutMode,
+        complete_queued_callbacks, frame_flags_for_scanout,
     };
 
     #[test]
@@ -870,19 +1126,39 @@ mod tests {
         let output = OutputId::new(1);
         let mut callbacks = CallbackLedger::default();
         assert!(callbacks.push(7, [output]).is_empty());
-        let mut admission = FrameAdmission::Idle;
-        assert_eq!(admission.queue(Some(7), output, &mut callbacks), vec![7]);
-        assert!(!admission.is_idle(), "scanout still owns the queued frame");
-        admission.defer_present();
-        assert_eq!(
-            admission.retire(),
-            Some(RetiredFrame {
-                lock_generation: None,
+        let mut lifecycle = OutputLifecycle::new();
+        assert!(matches!(
+            lifecycle.apply(OutputLifecycleEvent::QueueFrame {
                 presentation_id: Some(7),
-                deferred_present: true,
-            })
+                queued_scanout_release: None,
+                feedback: None,
+            }),
+            OutputLifecycleEffect::Queued {
+                stale_release: None
+            }
+        ));
+        assert_eq!(
+            complete_queued_callbacks(Some(7), output, &mut callbacks),
+            vec![7]
         );
-        assert!(admission.is_idle());
+        assert!(!lifecycle.is_idle(), "scanout still owns the queued frame");
+        lifecycle.apply(OutputLifecycleEvent::DeferPresent);
+        assert!(matches!(
+            lifecycle.apply(OutputLifecycleEvent::RetireFrame {
+                submitted_generation: 0,
+                lock_generation: None,
+            }),
+            OutputLifecycleEffect::Retired {
+                frame: RetiredFrame {
+                    lock_generation: None,
+                    presentation_id: Some(7),
+                    deferred_present: DeferredPresent::Pending,
+                },
+                retired_scanout_release: None,
+                feedback: None,
+            }
+        ));
+        assert!(lifecycle.is_idle());
         assert!(
             callbacks.retire(7, output).is_empty(),
             "callback completes once"
@@ -895,12 +1171,88 @@ mod tests {
         let second = OutputId::new(2);
         let mut callbacks = CallbackLedger::default();
         callbacks.push(7, [first, second]);
-        let mut a = FrameAdmission::Idle;
-        let mut b = FrameAdmission::Idle;
-        assert!(a.queue(Some(7), first, &mut callbacks).is_empty());
-        assert_eq!(b.queue(Some(7), second, &mut callbacks), vec![7]);
+        let mut a = OutputLifecycle::new();
+        let mut b = OutputLifecycle::new();
+        a.apply(OutputLifecycleEvent::QueueFrame {
+            presentation_id: Some(7),
+            queued_scanout_release: None,
+            feedback: None,
+        });
+        assert!(complete_queued_callbacks(Some(7), first, &mut callbacks).is_empty());
+        b.apply(OutputLifecycleEvent::QueueFrame {
+            presentation_id: Some(7),
+            queued_scanout_release: None,
+            feedback: None,
+        });
+        assert_eq!(
+            complete_queued_callbacks(Some(7), second, &mut callbacks),
+            vec![7]
+        );
         assert!(!a.is_idle() && !b.is_idle());
-        assert!(a.retire().is_some());
+        assert!(matches!(
+            a.apply(OutputLifecycleEvent::RetireFrame {
+                submitted_generation: 0,
+                lock_generation: None,
+            }),
+            OutputLifecycleEffect::Retired { .. }
+        ));
         assert!(!b.is_idle(), "outputs retain independent scanout admission");
+    }
+
+    #[test]
+    fn scanout_releases_advance_on_retire_and_drain_on_pause_or_failure() {
+        let first = DmabufReleaseId::new(1);
+        let second = DmabufReleaseId::new(2);
+        let mut lifecycle = OutputLifecycle::new();
+
+        lifecycle.apply(OutputLifecycleEvent::QueueFrame {
+            presentation_id: None,
+            queued_scanout_release: Some(first),
+            feedback: None,
+        });
+        assert!(matches!(
+            lifecycle.apply(OutputLifecycleEvent::RetireFrame {
+                submitted_generation: 0,
+                lock_generation: None,
+            }),
+            OutputLifecycleEffect::Retired {
+                retired_scanout_release: None,
+                ..
+            }
+        ));
+
+        lifecycle.apply(OutputLifecycleEvent::QueueFrame {
+            presentation_id: None,
+            queued_scanout_release: Some(second),
+            feedback: None,
+        });
+        assert!(matches!(
+            lifecycle.apply(OutputLifecycleEvent::MarkUnavailable),
+            OutputLifecycleEffect::Releases(releases) if releases == vec![second, first]
+        ));
+        assert!(!lifecycle.is_available());
+        assert_eq!(lifecycle.generation(), None);
+    }
+
+    #[test]
+    fn activate_advances_generation_so_stale_pre_suspend_vblanks_are_ignored() {
+        let mut lifecycle = OutputLifecycle::new();
+        lifecycle.apply(OutputLifecycleEvent::QueueFrame {
+            presentation_id: Some(11),
+            queued_scanout_release: None,
+            feedback: None,
+        });
+        lifecycle.apply(OutputLifecycleEvent::Pause);
+        lifecycle.apply(OutputLifecycleEvent::Activate);
+        assert_eq!(lifecycle.generation(), Some(1));
+        assert!(lifecycle.is_idle());
+
+        assert!(matches!(
+            lifecycle.apply(OutputLifecycleEvent::RetireFrame {
+                submitted_generation: 0,
+                lock_generation: None,
+            }),
+            OutputLifecycleEffect::None
+        ));
     }
 }
