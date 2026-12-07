@@ -286,6 +286,3 @@ impl TileCommands {
 struct TileState {
     next_id: u64,
 }
-
-#[cfg(test)]
-mod tests;

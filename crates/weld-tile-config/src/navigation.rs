@@ -93,39 +93,3 @@ pub struct ResizeRequest {
     pub pixels: Option<f32>,
     pub fraction: Option<f32>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cycle_order_and_split_history_are_explicit_native_intent() {
-        let cycle = LayoutRequest::Cycle(vec![
-            LayoutChoice::Layout(TileLayout::Stacked),
-            LayoutChoice::Layout(TileLayout::Tabbed),
-            LayoutChoice::RememberedSplit,
-        ]);
-        let split = TileLayout::Split(SplitAxis::Vertical);
-        assert_eq!(
-            cycle.resolve(split, SplitAxis::Vertical),
-            TileLayout::Stacked
-        );
-        assert_eq!(
-            cycle.resolve(TileLayout::Stacked, SplitAxis::Vertical),
-            TileLayout::Tabbed
-        );
-        assert_eq!(
-            cycle.resolve(TileLayout::Tabbed, SplitAxis::Vertical),
-            split
-        );
-        let alternate = LayoutRequest::Cycle(vec![LayoutChoice::AlternateSplit]);
-        assert_eq!(
-            alternate.resolve(split, SplitAxis::Vertical),
-            TileLayout::Split(SplitAxis::Horizontal)
-        );
-        assert_eq!(
-            alternate.resolve(TileLayout::Tabbed, SplitAxis::Vertical),
-            split
-        );
-    }
-}

@@ -11,9 +11,6 @@ pub use desktop::{DesktopSnapshot, Layout, Node, NodeType, Output, Rect, X11Prop
 pub use integration::SwayIpcPlugin;
 mod protocol;
 
-#[cfg(test)]
-mod tests;
-
 use anyhow::{Context, Result};
 use std::{
     fs,

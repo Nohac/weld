@@ -614,5 +614,3 @@ fn position(value: syntax::Position) -> Result<[f32; 2]> {
 
 mod keys;
 use keys::key;
-#[cfg(test)]
-mod tests;

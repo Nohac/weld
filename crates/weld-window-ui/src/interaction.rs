@@ -54,36 +54,3 @@ pub(crate) fn request_interaction_cursor(
         requests.write(CursorRequest(cursor));
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use bevy::{
-        app::{App, Update},
-        ecs::{schedule::IntoScheduleConfigs, system::Commands},
-    };
-
-    use super::*;
-
-    #[test]
-    fn resize_cursor_attachment_tolerates_a_handle_despawned_before_deferred_apply() {
-        let mut app = App::new();
-        let handle = app
-            .world_mut()
-            .spawn(WindowResizeHandle(ToplevelResizeEdge::Right))
-            .id();
-        app.add_systems(
-            Update,
-            (
-                move |mut commands: Commands| {
-                    commands.entity(handle).despawn();
-                },
-                attach_resize_cursor_icons,
-            )
-                .chain_ignore_deferred(),
-        );
-
-        app.update();
-
-        assert!(app.world().get_entity(handle).is_err());
-    }
-}

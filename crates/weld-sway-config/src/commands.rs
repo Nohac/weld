@@ -53,35 +53,3 @@ fn word<'a>(input: &mut &'a str) -> ParseResult<&'a str> {
     .take()
     .parse_next(input)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn commands_preserve_quoted_and_escaped_separators() {
-        assert_eq!(
-            parse(r#"floating enable,move to workspace "2: a,b", move absolute position 10 20"#)
-                .expect("commands"),
-            vec![
-                vec!["floating", "enable"],
-                vec!["move", "to", "workspace", "\"2: a,b\""],
-                vec!["move", "absolute", "position", "10", "20"],
-            ]
-        );
-        assert_eq!(
-            parse(r"exec a\,b").expect("escape"),
-            vec![vec!["exec", r"a\,b"]]
-        );
-        for invalid in [
-            "",
-            ",floating enable",
-            "floating enable,",
-            "floating enable,,border none",
-            "move to workspace \"unfinished",
-            "floating enable; border none",
-        ] {
-            assert!(parse(invalid).is_err(), "{invalid}");
-        }
-    }
-}

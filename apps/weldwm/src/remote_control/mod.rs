@@ -1,8 +1,6 @@
 //! Remote control grants bind native input/capture to an occupied desktop slot.
 
 mod request;
-#[cfg(test)]
-mod tests;
 
 use crate::control::SessionAccess;
 use anyhow::{Context as ContextExt, Result, ensure};

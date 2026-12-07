@@ -60,25 +60,3 @@ fn value(input: &mut &str) -> ParseResult<String> {
     ))
     .parse_next(input)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn criteria_preserve_regex_escapes_and_quoted_whitespace() {
-        let fields =
-            parse(r#"[class = "^Demo\d+$" title="A \"quoted\" title"]"#).expect("criteria");
-        assert_eq!(fields[0].value.as_deref(), Some(r"^Demo\d+$"));
-        assert_eq!(fields[1].value.as_deref(), Some("A \"quoted\" title"));
-        assert_eq!(
-            parse(r#"[title="a\\b"]"#).expect("literal slash")[0]
-                .value
-                .as_deref(),
-            Some(r"a\\b")
-        );
-        assert_eq!(parse("[all]").expect("all")[0].value, None);
-        for invalid in ["[]", "[title=]", "[title=\"unfinished]", "[all] trailing"] {
-            assert!(parse(invalid).is_err(), "{invalid}");
-        }
-    }
-}

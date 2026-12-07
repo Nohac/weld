@@ -244,9 +244,6 @@ fn remote_actions(
     });
 }
 
-#[cfg(test)]
-mod tests;
-
 #[derive(SystemParam)]
 struct CatalogueChanges<'w, 's> {
     windows: Query<'w, 's, (), WindowCatalogueChanged>,

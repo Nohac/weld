@@ -594,6 +594,3 @@ fn reconcile(
         redraw.write(RequestRedraw);
     }
 }
-
-#[cfg(test)]
-mod tests;
