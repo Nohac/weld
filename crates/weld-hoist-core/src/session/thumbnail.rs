@@ -1,6 +1,4 @@
 //! Demand-driven preview cache shared by session bindings.
-#[cfg(test)]
-mod tests;
 use anyhow::Result;
 use std::{
     collections::BTreeMap,

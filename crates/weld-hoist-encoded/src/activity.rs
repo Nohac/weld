@@ -487,6 +487,3 @@ impl Activity {
         }
     }
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

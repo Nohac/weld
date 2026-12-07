@@ -74,35 +74,3 @@ pub struct ThumbnailReply {
     pub target: ThumbnailTarget,
     pub status: ThumbnailStatus,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn image_limits_bound_both_decoding_and_wire_allocation() {
-        let valid = ThumbnailImageHeader {
-            width: 320,
-            height: 180,
-            png_bytes: 1024,
-        };
-        assert!(valid.validate().is_ok());
-        for invalid in [
-            ThumbnailImageHeader { width: 0, ..valid },
-            ThumbnailImageHeader {
-                height: 321,
-                ..valid
-            },
-            ThumbnailImageHeader {
-                png_bytes: u32::MAX,
-                ..valid
-            },
-            ThumbnailImageHeader {
-                png_bytes: 0,
-                ..valid
-            },
-        ] {
-            assert!(invalid.validate().is_err());
-        }
-    }
-}

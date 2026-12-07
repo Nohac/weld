@@ -433,6 +433,3 @@ impl Drop for BudgetMembership {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,40 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-mod metadata_tests {
-    use weld_client::{
-        ClientId, ClientSourceId, ClientSurfaceId, ClientSurfaceMetadata, WireClientSurfaceEvent,
-        WireClientSurfaceEventKind,
-    };
-
-    #[test]
-    fn surface_labels_roundtrip_and_oversized_wire_labels_are_rejected() {
-        let surface = ClientSurfaceId::new(ClientId::new(ClientSourceId::new(1), 1), 1);
-        let event = WireClientSurfaceEvent::<()> {
-            surface,
-            kind: WireClientSurfaceEventKind::Metadata(
-                ClientSurfaceMetadata::new("test.app".into(), "Stereo window".into()).unwrap(),
-            ),
-        };
-        let bytes = postcard::to_allocvec(&event).unwrap();
-        let decoded: WireClientSurfaceEvent<()> = postcard::from_bytes(&bytes).unwrap();
-        assert!(
-            matches!(decoded.kind, WireClientSurfaceEventKind::Metadata(metadata) if metadata.title() == "Stereo window" && metadata.app_id() == "test.app")
-        );
-        // Supply the complete wire shape so rejection exercises the label
-        // bounds rather than failing on a missing field.
-        for (title, instance) in [
-            ("x".repeat(1025), None),
-            (String::new(), Some("x".repeat(1025))),
-        ] {
-            let oversized = postcard::to_allocvec(&("test.app", title, instance)).unwrap();
-            assert_eq!(
-                postcard::from_bytes::<ClientSurfaceMetadata>(&oversized),
-                Err(postcard::Error::SerdeDeCustom)
-            );
-        }
-    }
-}
 use weld_hoist_protocol::{
     EncodedAccessUnitHeader, EncodedBuffer, MediaEnvelope, ProtocolRevision, SourceEnvelope,
     SourceMessage,

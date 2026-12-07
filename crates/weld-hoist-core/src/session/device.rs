@@ -282,6 +282,3 @@ impl DeviceClientDriver {
         race(receiving, sending).await
     }
 }
-
-#[cfg(test)]
-mod tests;

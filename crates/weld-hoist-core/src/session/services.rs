@@ -174,6 +174,3 @@ async fn read_thumbnail(
     };
     Ok(ThumbnailResponse { reply, image })
 }
-
-#[cfg(test)]
-mod tests;

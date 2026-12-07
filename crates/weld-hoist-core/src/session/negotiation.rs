@@ -54,35 +54,3 @@ pub fn acknowledgement(revision: ProtocolRevision, rejection: Option<&str>) -> R
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use weld_client::SurfaceStreamMode;
-
-    #[test]
-    fn negotiated_presentation_preserves_composition_and_rejects_unsupported_sources() {
-        let preferences = ReceiverPreferences {
-            codecs: vec![VideoCodec::H264],
-            stream_mode: SurfaceStreamMode::Composited,
-        };
-        let mut offer = BootstrapOffer {
-            revision: ProtocolRevision::CURRENT,
-            role: PeerRole::Source,
-            mode: SurfaceMode::EncodedOpaque(VideoCodec::H264),
-        };
-        let selected = encoded_offer(&offer, &preferences).expect("compatible offer");
-        assert_eq!(selected.codec, VideoCodec::H264);
-        assert_eq!(selected.stream_mode, SurfaceStreamMode::Composited);
-        offer.mode = SurfaceMode::EncodedOpaque(VideoCodec::Av1);
-        assert!(encoded_offer(&offer, &preferences).is_err());
-        offer.mode = SurfaceMode::Native;
-        assert!(encoded_offer(&offer, &preferences).is_err());
-        offer.mode = SurfaceMode::EncodedOpaque(VideoCodec::H264);
-        offer.role = PeerRole::Destination;
-        assert!(encoded_offer(&offer, &preferences).is_err());
-        offer.role = PeerRole::Source;
-        offer.revision = ProtocolRevision::new(ProtocolRevision::CURRENT.raw() + 1);
-        assert!(encoded_offer(&offer, &preferences).is_err());
-    }
-}

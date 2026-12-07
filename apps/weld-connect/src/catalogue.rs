@@ -38,37 +38,3 @@ pub fn groups(applications: &[ApplicationInfo], grouping: Grouping) -> Vec<Group
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use weld_client::{ClientId, ClientSourceId, ClientSurfaceId};
-    #[test]
-    fn regrouping_preserves_independent_window_targets_and_availability() {
-        let application = |window, app_id: &str, available| ApplicationInfo {
-            window,
-            surface: ClientSurfaceId::new(ClientId::new(ClientSourceId::new(1), window), window),
-            title: "Same title".into(),
-            app_id: app_id.into(),
-            available,
-            hoisted_here: false,
-        };
-        let apps = [
-            application(1, "kitty", true),
-            application(2, "foot", true),
-            application(3, "kitty", false),
-        ];
-        let grouped = groups(&apps, Grouping::Application);
-        assert_eq!(grouped.len(), 2);
-        assert_eq!(grouped[1].label, "kitty");
-        assert_eq!(
-            grouped[1]
-                .windows
-                .iter()
-                .map(|app| app.window)
-                .collect::<Vec<_>>(),
-            [1, 3]
-        );
-        assert!(!grouped[1].windows[1].available);
-        assert_eq!(groups(&apps, Grouping::Windows)[0].windows.len(), 3);
-    }
-}

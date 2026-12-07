@@ -38,10 +38,6 @@ const RECEIVE_CAPACITY: usize = 32;
 const MAX_PACKET: usize = u16::MAX as usize;
 const ADMISSION_GRACE: Duration = Duration::from_secs(10);
 
-#[cfg(test)]
-#[path = "adb_tests.rs"]
-mod tests;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
     Pending,

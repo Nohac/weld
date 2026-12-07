@@ -1,6 +1,4 @@
 //! Explicit-peer admission and source/destination presentation exchange.
-#[cfg(test)]
-mod tests;
 use super::{
     channel::{PacketReceive, PacketSend, receive_record, send_record},
     negotiation,

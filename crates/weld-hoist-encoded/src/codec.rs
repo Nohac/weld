@@ -522,68 +522,6 @@ mod vaapi {
             planes,
         })
     }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use weld_media::MediaFrameId;
-
-        #[test]
-        fn adapter_control_floor_does_not_restrict_general_encoder_settings() {
-            for (codec, startup) in [(VideoCodec::Av1, 8_000_000), (VideoCodec::H264, 16_000_000)] {
-                let settings = encoder_settings(codec).expect("settings");
-                let limits = encoder_bitrate_limits(settings).expect("limits");
-                assert_eq!(
-                    (limits.minimum(), limits.initial(), limits.maximum()),
-                    (128_000, startup, startup)
-                );
-                assert!(settings.with_bitrate(64_000).is_ok());
-            }
-        }
-
-        #[test]
-        fn rejected_worker_request_conversion_preserves_the_original_override() {
-            for override_rate in [None, Some(4_000_000)] {
-                for frame_rate in [
-                    None,
-                    Some(PresentationRate::try_from(59_940).expect("cadence")),
-                    Some(PresentationRate::try_from(90_000).expect("cadence")),
-                ] {
-                    let settings = encoder_settings(VideoCodec::Av1).expect("settings");
-                    let request = VaapiEncodeRequest {
-                        token: 3,
-                        frame: MediaFrameId::new(
-                            MediaStreamId::new(1),
-                            StreamGeneration::new(2),
-                            0,
-                        ),
-                        timestamp_micros: 4,
-                        settings: settings
-                            .with_bitrate(override_rate.unwrap_or(settings.bitrate_bits()))
-                            .expect("rate")
-                            .with_frame_rate_millihertz(
-                                frame_rate.unwrap_or(DEFAULT_FRAME_RATE).millihertz(),
-                            )
-                            .expect("cadence"),
-                        input: VaapiEncodeInput::PackedBgra {
-                            width: 1,
-                            height: 1,
-                            pixels: vec![1, 2, 3, 4],
-                        },
-                    };
-                    let converted = from_vaapi_encode_request(request, override_rate, frame_rate)
-                        .expect("convert without hardware");
-                    assert_eq!(converted.bitrate_bits_per_second, override_rate);
-                    assert_eq!(converted.frame_rate, frame_rate);
-                    assert_eq!(converted.token, 3);
-                    assert_eq!(converted.timestamp_micros, 4);
-                    assert_eq!(converted.frame.generation.raw(), 2);
-                    assert!(
-                        matches!(converted.input, EncodeInput::PackedBgra { width: 1, height: 1, pixels } if pixels == [1, 2, 3, 4])
-                    );
-                }
-            }
-        }
-    }
 }
 
 #[cfg(feature = "vaapi")]

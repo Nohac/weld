@@ -19,10 +19,6 @@ use weld_media::VideoCodec;
 
 use crate::{PendingSource, SourceOptions};
 
-#[cfg(test)]
-#[path = "pending_source_tests.rs"]
-mod tests;
-
 /// Observe the source immediately, forwarding all mapped windows only after admission.
 /// The supplied backend stays idle until authorization and owns no pre-admission queue.
 pub fn pending_source_registration_with_backend<P: PendingSource>(

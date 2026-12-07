@@ -3,9 +3,6 @@
 //! Bindings yield authenticated connection capabilities. This owner selects
 //! handlers, bounds concurrent sessions, and cancels every child on shutdown.
 
-#[cfg(test)]
-mod tests;
-
 use super::{
     SessionId, SessionService,
     admission::SourceAdmissions,

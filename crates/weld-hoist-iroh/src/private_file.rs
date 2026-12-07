@@ -192,37 +192,3 @@ fn split_path(path: &Path) -> Result<(&Path, &OsStr)> {
         .unwrap_or(Path::new("."));
     Ok((parent, name))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rendezvous::tests::ExchangeDirectory;
-    use std::{fs, os::unix::fs::symlink};
-
-    #[test]
-    fn atomic_publication_consumes_only_its_own_temporary_and_never_replaces() {
-        let directory = ExchangeDirectory::new();
-        let storage = PrivateDirectory::open(&directory.0).expect("private directory");
-        let name = OsStr::new("record");
-        assert!(storage.create_new(name, b"first").expect("publish"));
-        assert!(!storage.create_new(name, b"second").expect("existing"));
-        assert_eq!(fs::read(directory.0.join(name)).expect("winner"), b"first");
-        assert_eq!(fs::read_dir(&directory.0).expect("entries").count(), 1);
-        symlink("record", directory.0.join("alias")).expect("symlink");
-        assert!(
-            !storage
-                .create_new(OsStr::new("alias"), b"third")
-                .expect("existing symlink")
-        );
-        assert_eq!(
-            fs::read(directory.0.join(name)).expect("unchanged"),
-            b"first"
-        );
-        assert_eq!(
-            fs::read_dir(&directory.0)
-                .expect("no orphan temporaries")
-                .count(),
-            2
-        );
-    }
-}

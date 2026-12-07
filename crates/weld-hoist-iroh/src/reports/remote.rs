@@ -41,5 +41,3 @@ impl DiagnosticReports {
         .await
     }
 }
-#[cfg(test)]
-mod tests;

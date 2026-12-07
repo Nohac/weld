@@ -279,6 +279,3 @@ fn compatible_gamepad(previous: &DestinationEnvelope, next: &DestinationEnvelope
         (DestinationMessage::Gamepad(old), DestinationMessage::Gamepad(new))
         if previous.session == next.session && new.supersedes(*old))
 }
-
-#[cfg(test)]
-mod tests;

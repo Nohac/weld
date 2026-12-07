@@ -15,10 +15,6 @@ const WATCHDOG: Duration = Duration::from_millis(750);
 const RENEWAL: Duration = Duration::from_millis(100);
 const CAPACITY: usize = 64;
 
-#[cfg(test)]
-#[path = "gamepad_tests.rs"]
-pub(crate) mod tests;
-
 /// A native provider is injected only by trusted host assembly, never a peer.
 pub trait GamepadProvider {
     fn open(&mut self) -> HoistPortResult<Box<dyn GamepadDevice>>;

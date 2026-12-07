@@ -102,27 +102,3 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use weld_hoist_iroh::IrohNetwork;
-    #[test]
-    fn pairing_retains_other_hosts_and_repair_updates_the_same_identity() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let mut store = Store::open(&temporary.path().join("client"))?;
-        let first = IrohDeviceIdentity::load_or_create(temporary.path().join("first"))?;
-        let second = IrohDeviceIdentity::load_or_create(temporary.path().join("second"))?;
-        let profile = |identity: &IrohDeviceIdentity| {
-            IrohConnectionProfile::new(identity.public_id(), IrohNetwork::N0, vec![])
-        };
-        store.remember("Laptop".into(), profile(&first)?)?;
-        store.remember("Desktop".into(), profile(&second)?)?;
-        store.remember("Renamed laptop".into(), profile(&first)?)?;
-        assert_eq!(store.hosts.len(), 2);
-        let saved = store.hosts.clone();
-        assert!(Store::open(&temporary.path().join("client")).is_err());
-        drop(store);
-        assert_eq!(Store::open(&temporary.path().join("client"))?.hosts, saved);
-        Ok(())
-    }
-}

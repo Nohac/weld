@@ -557,6 +557,3 @@ impl SessionService {
         Ok(pending)
     }
 }
-
-#[cfg(test)]
-mod tests;

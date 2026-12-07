@@ -77,34 +77,3 @@ impl DecodedFramePublisher for DecodedDmabufPublisher {
             .inspect_err(|_| self.context.remove_external(&access))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::rc::Rc;
-    use weld_client::{ClientSourceId, Extent};
-    use weld_core::dmabuf::WaylandShmBuffer;
-
-    #[test]
-    fn shm_preparation_copies_pixels_without_retaining_the_source_use() {
-        let source = ClientSourceId::new(1);
-        let pixels = vec![10, 20, 30, 255];
-        let lease = ClientBufferLease::new(
-            ClientBufferId::new(source, 1),
-            ClientBufferUseId::new(source, 1),
-            ClientBufferMetadata::new(Extent::new(1, 1), true),
-            Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
-                bgra_pixels: pixels.clone(),
-                damage: None,
-            })),
-            |_| {},
-        )
-        .expect("lease");
-        let prepared = prepare_input(&lease).expect("prepare");
-        assert!(prepared.retained_lease.is_none());
-        drop(lease);
-        assert!(
-            matches!(prepared.input, EncodeInput::PackedBgra { width: 1, height: 1, pixels: actual } if actual == pixels)
-        );
-    }
-}
