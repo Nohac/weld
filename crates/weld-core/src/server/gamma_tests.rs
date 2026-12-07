@@ -73,14 +73,12 @@ fn applied(f: &mut Fixture, output: u32) -> Vec<Option<GammaRamp>> {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn gamma_is_not_advertised_by_ordinary_servers() {
     let f = Fixture::new();
     assert!(f.observer.gamma.manager.is_none());
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn gamma_coalesces_per_output_and_restores_on_owner_destruction() {
     let mut f = Fixture::with_protocols(false, true);
     let first = control(&f, 1, 1);
@@ -121,7 +119,6 @@ fn gamma_coalesces_per_output_and_restores_on_owner_destruction() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn gamma_reapplies_after_resume_and_fails_only_the_affected_output() {
     let mut f = Fixture::with_protocols(false, true);
     let first = control(&f, 1, 1);
@@ -159,7 +156,6 @@ fn gamma_reapplies_after_resume_and_fails_only_the_affected_output() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn gamma_disconnect_restores_original_tables() {
     let mut f = Fixture::with_protocols(false, true);
     let first = control(&f, 1, 1);
@@ -189,7 +185,6 @@ fn gamma_disconnect_restores_original_tables() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn gamma_invalid_fd_posts_protocol_error_and_releases_the_output() {
     let mut f = Fixture::with_protocols(false, true);
     let first = control(&f, 1, 1);

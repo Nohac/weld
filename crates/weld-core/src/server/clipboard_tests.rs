@@ -113,7 +113,6 @@ impl Reader {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn clipboard_readers_keep_desktop_selection_while_remote_seats_are_private() {
     let mut f = Fixture::new();
     let surface = f.surface(2001);

@@ -38,7 +38,6 @@ fn setup() -> (Fixture, [SurfaceId; 2], ClientInputController) {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn fallback_holds_reject_whole_conflicting_sequences_and_disconnect_releases() {
     let (mut f, windows, peer) = setup();
     f.server.route_controller_focus(None, Some(windows[0]));
@@ -84,7 +83,6 @@ fn fallback_holds_reject_whole_conflicting_sequences_and_disconnect_releases() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn newest_seat_client_accepts_local_handoff_and_recovers_after_peer_disconnect() {
     let mut f = Fixture::new();
     f.observer.input.newest_only = true;
@@ -183,7 +181,6 @@ fn newest_seat_client_accepts_local_handoff_and_recovers_after_peer_disconnect()
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn local_handoff_does_not_choose_between_peer_bindings() {
     let mut f = Fixture::new();
     let surface = f.surface(804);
@@ -235,7 +232,6 @@ fn selected_mimes(f: &Fixture) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn fallback_clipboards_stay_with_controllers_after_context_moves() {
     let (mut f, windows, peer) = setup();
     let manager = f
@@ -344,7 +340,6 @@ impl Dispatch<wl_data_source::WlDataSource, u32> for Observer {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn late_native_binding_waits_for_the_fallback_hold_to_finish() {
     let (mut f, windows, peer) = setup();
     f.server
@@ -416,7 +411,6 @@ fn late_native_binding_waits_for_the_fallback_hold_to_finish() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn fallback_does_not_steal_another_applications_local_input_or_clipboard_focus() {
     let (mut f, windows, peer) = setup();
     let (server_socket, client_socket) = UnixStream::pair().expect("socket pair");
@@ -533,7 +527,6 @@ fn fallback_does_not_steal_another_applications_local_input_or_clipboard_focus()
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn destroyed_fallback_target_releases_holds_before_another_controller_takes_over() {
     let (mut f, windows, peer) = setup();
     f.server
@@ -570,7 +563,6 @@ fn destroyed_fallback_target_releases_holds_before_another_controller_takes_over
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn popup_grabs_use_the_bound_context_in_native_and_fallback_routes() {
     for fallback in [false, true] {
         let mut f = Fixture::new();
@@ -657,7 +649,6 @@ fn popup_grabs_use_the_bound_context_in_native_and_fallback_routes() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn passive_hover_and_late_leave_do_not_take_over_remote_fallback_focus() {
     let (mut f, windows, peer) = setup();
     f.server.route_controller_focus(None, Some(windows[0]));
@@ -702,7 +693,6 @@ fn passive_hover_and_late_leave_do_not_take_over_remote_fallback_focus() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn popup_teardown_preserves_parent_keyboard_focus_and_held_keys() {
     for held_button in [false, true] {
         let mut f = Fixture::new();

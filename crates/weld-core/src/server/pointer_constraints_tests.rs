@@ -166,7 +166,6 @@ fn lock(
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn pointer_lock_preserves_relative_motion_hiding_and_unlock_hint() {
     let mut f = Fixture::new();
     let (surface, window) = window(&mut f, 1801);
@@ -293,7 +292,6 @@ fn pointer_lock_preserves_relative_motion_hiding_and_unlock_hint() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn pointer_lock_tracks_keyboard_focus_visibility_and_oneshot_lifetime() {
     let mut f = Fixture::new();
     let (surface, first) = window(&mut f, 1811);
@@ -351,7 +349,6 @@ fn pointer_lock_tracks_keyboard_focus_visibility_and_oneshot_lifetime() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn pointer_confinement_uses_committed_regions_and_scaled_coordinates() {
     let mut f = Fixture::new();
     let (surface, window) = window(&mut f, 1821);
@@ -432,7 +429,6 @@ fn pointer_confinement_uses_committed_regions_and_scaled_coordinates() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn pointer_lock_host_focus_loss_releases_and_does_not_reactivate_without_focus() {
     let mut f = Fixture::new();
     let (surface, window) = window(&mut f, 1831);
@@ -451,7 +447,6 @@ fn pointer_lock_host_focus_loss_releases_and_does_not_reactivate_without_focus()
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn pointer_lock_remote_seat_cannot_capture_the_desktop() {
     let mut f = Fixture::new();
     let (surface, window) = window(&mut f, 1841);

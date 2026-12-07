@@ -183,11 +183,11 @@ mod tests {
     use weld_input_config::KeymapConfig;
 
     #[test]
-    #[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
     fn native_and_shell_maps_switch_together_after_held_keys_release() {
         let event_loop = EventLoop::<ServerState>::try_new().expect("loop");
         let (_sender, receiver) = channel::channel();
-        let socket = format!("weld-keymap-test-{}", std::process::id());
+        let socket_dir = tempfile::tempdir().expect("socket tempdir");
+        let socket = socket_dir.path().join("wayland-0");
         let mut server = ServerState::new(
             &event_loop.handle(),
             Display::new().expect("display"),
@@ -196,7 +196,7 @@ mod tests {
             ServerOptions {
                 started_at: Instant::now(),
                 seat_name: "keyboard-test",
-                socket_name: Some(&socket),
+                socket_name: Some(socket.to_str().expect("socket path")),
                 dmabuf_capabilities: None,
                 dmabuf_sources: DmabufSourceCache::unavailable(),
                 keyboard_repeat_mode: KeyboardRepeatMode::Client,

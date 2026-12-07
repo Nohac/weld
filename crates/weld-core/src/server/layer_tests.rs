@@ -7,7 +7,6 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 delegate_noop!(Observer: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn bottom_panel_menus_flip_inside_scaled_output_and_reposition() {
     let mut f = Fixture::new();
     f.server.update_output_metrics(
@@ -105,7 +104,6 @@ fn bottom_panel_menus_flip_inside_scaled_output_and_reposition() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn layer_popups_follow_the_selected_output_and_scale() {
     let mut f = Fixture::new();
     let output = f
@@ -208,7 +206,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Observer {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn panel_reservation_launcher_focus_and_remap_follow_protocol_lifecycle() {
     let mut f = Fixture::new();
     let root = f.surface(91);
@@ -336,7 +333,6 @@ fn panel_reservation_launcher_focus_and_remap_follow_protocol_lifecycle() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn unchanged_layer_buffer_commit_skips_work_area_but_requests_presentation_and_frame_callback() {
     let mut f = Fixture::new();
     let root = f.surface(92);

@@ -97,7 +97,6 @@ fn request(fixture: &Fixture, surface: &wl_surface::WlSurface, id: u32) {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn feedback_tracks_sampled_revision_and_completes_only_at_output_retirement() {
     let mut f = Fixture::new();
     assert_eq!(
@@ -165,7 +164,6 @@ fn feedback_tracks_sampled_revision_and_completes_only_at_output_retirement() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn superseded_and_unmapped_commits_are_discarded_and_nested_feedback_has_no_hardware_claims() {
     let mut f = Fixture::new();
     let surface = f.surface(1);
@@ -229,7 +227,6 @@ fn superseded_and_unmapped_commits_are_discarded_and_nested_feedback_has_no_hard
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn subsurface_feedback_requires_its_own_sampled_layer() {
     let mut f = Fixture::new();
     let root = f.surface(1);

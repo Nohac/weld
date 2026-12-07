@@ -160,7 +160,6 @@ fn real_kitty_shared_process_accepts_local_and_remote_input() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn first_seat_client_switches_between_local_and_remote_windows() {
     let mut f = Fixture::new();
     f.observer.input.first_only = true;
@@ -264,7 +263,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Observer {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn held_control_survives_closing_its_press_recipient_and_releases_on_the_next_window() {
     let mut f = Fixture::new();
     let keymap = crate::input::KeyboardKeymap::compile(&weld_input_config::KeymapConfig {
@@ -352,7 +350,6 @@ fn held_control_survives_closing_its_press_recipient_and_releases_on_the_next_wi
     );
 }
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn local_keyboard_synchronization_preserves_caps_lock_and_layout_group() {
     let mut f = Fixture::new();
     let keymap = crate::input::KeyboardKeymap::compile(&weld_input_config::KeymapConfig {
@@ -475,7 +472,6 @@ pub(super) fn button(surface: SurfaceId, state: ButtonState) -> ClientInputEvent
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn local_surface_handoff_releases_native_holds_without_retiring_peer_input() {
     let mut f = Fixture::new();
     let mut windows = Vec::new();
@@ -590,7 +586,6 @@ fn local_surface_handoff_releases_native_holds_without_retiring_peer_input() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn peer_seats_share_windows_but_isolate_focus_holds_and_disconnect() {
     let mut f = Fixture::new();
     let mut windows = Vec::new();

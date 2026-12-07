@@ -67,7 +67,6 @@ fn lock(f: &Fixture, id: u32) -> ExtSessionLockV1 {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn session_lock_confirms_after_all_outputs_and_isolates_input_until_unlock() {
     let mut f = Fixture::with_session_lock(true);
     let capture_source = smithay::wayland::image_capture_source::ImageCaptureSource::new();
@@ -253,7 +252,6 @@ fn session_lock_confirms_after_all_outputs_and_isolates_input_until_unlock() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn abandoned_lock_stays_protected_and_replacement_needs_fresh_frames() {
     let mut f = Fixture::with_session_lock(true);
     let owner = lock(&f, 1);
@@ -285,14 +283,12 @@ fn abandoned_lock_stays_protected_and_replacement_needs_fresh_frames() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn presentation_free_host_does_not_advertise_session_lock() {
     let f = Fixture::new();
     assert!(f.observer.lock.manager.is_none());
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn session_lock_preserves_xkb_remappings_and_local_led_state() {
     let mut f = Fixture::with_session_lock(true);
     let keymap = crate::input::KeyboardKeymap::compile(&weld_input_config::KeymapConfig {
@@ -372,7 +368,6 @@ fn session_lock_preserves_xkb_remappings_and_local_led_state() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn remote_input_and_frame_callbacks_continue_while_desktop_is_locked() {
     let mut f = Fixture::with_session_lock(true);
     let surface = f.surface(1200);
@@ -420,7 +415,6 @@ fn remote_input_and_frame_callbacks_continue_while_desktop_is_locked() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn confirmed_locker_disconnect_keeps_session_locked() {
     let mut f = Fixture::with_session_lock(true);
     let _owner = lock(&f, 1);

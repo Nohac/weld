@@ -30,7 +30,6 @@ impl Dispatch<XdgActivationTokenV1, ()> for Observer {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn activation_requests_attention_without_stealing_focus_and_tokens_are_one_shot() {
     let mut f = Fixture::new();
     let first = f.surface(1);

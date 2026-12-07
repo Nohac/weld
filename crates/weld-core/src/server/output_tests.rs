@@ -346,6 +346,7 @@ impl Dispatch<wl_callback::WlCallback, bool> for Observer {
 }
 
 struct Fixture {
+    _socket_dir: tempfile::TempDir,
     event_loop: EventLoop<'static, ServerState>,
     server: ServerState,
     client: Client,
@@ -368,7 +369,8 @@ impl Fixture {
         let (_, receiver) = channel::channel();
         let display = Display::new().expect("display");
         let mut handle = display.handle();
-        let socket = std::env::temp_dir().join(format!("weld-output-test-{}", std::process::id()));
+        let socket_dir = tempfile::tempdir().expect("socket tempdir");
+        let socket = socket_dir.path().join("wayland-0");
         let mut server = ServerState::new(
             &event_loop.handle(),
             display,
@@ -424,6 +426,7 @@ impl Fixture {
         let queue = connection.new_event_queue();
         connection.display().get_registry(&queue.handle(), ());
         let mut fixture = Self {
+            _socket_dir: socket_dir,
             event_loop,
             server,
             client,
@@ -532,7 +535,6 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn hidden_local_presentation_pauses_callbacks_but_active_remote_demand_keeps_them_alive() {
     let mut f = Fixture::new();
     let surface = f.surface(50);
@@ -642,7 +644,6 @@ fn hidden_local_presentation_pauses_callbacks_but_active_remote_demand_keeps_the
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn fullscreen_size_and_state_arrive_in_one_configure_and_restore_constraints() {
     use crate::surface::Extent;
     let mut f = Fixture::new();
@@ -702,7 +703,6 @@ fn fullscreen_size_and_state_arrive_in_one_configure_and_restore_constraints() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn tiled_configures_override_client_limits_and_restore_them_when_floating() {
     use weld_client::{Extent, ToplevelLayout};
     let mut f = Fixture::new();
@@ -747,7 +747,6 @@ fn tiled_configures_override_client_limits_and_restore_them_when_floating() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn application_popups_follow_the_anchor_output_and_parent_geometry() {
     let mut f = Fixture::new();
     let left = OutputId::new(1);
@@ -810,7 +809,6 @@ fn application_popups_follow_the_anchor_output_and_parent_geometry() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn output_assignment_follows_attached_subtrees_and_scale_changes() {
     let mut f = Fixture::new();
     let parent = f.surface(1);
@@ -942,7 +940,6 @@ delegate_noop!(Observer: ignore OrgKdeKwinServerDecorationManager);
 delegate_noop!(Observer: ignore OrgKdeKwinServerDecoration);
 
 #[test]
-#[ignore = "uses a private Wayland socket; run serialized"]
 fn kde_decoration_follows_surface_across_role_creation_and_release() {
     use weld_client::WindowDecoration::{ClientSide, ServerSide};
     let mut f = Fixture::new();

@@ -122,7 +122,6 @@ fn workspace(id: u64, output: u64, active: bool) -> DesktopWorkspace {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn empty_initial_inventory_still_completes() {
     let mut f = Fixture::new();
     f.server.outputs.clear();
@@ -139,7 +138,6 @@ fn empty_initial_inventory_still_completes() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn workspace_inventory_diffs_and_commit_batched_activation() {
     let mut f = Fixture::new();
     assert!(f.observer.workspaces.manager.is_none());
@@ -257,7 +255,6 @@ fn workspace_inventory_diffs_and_commit_batched_activation() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn late_output_binding_and_group_removal_keep_membership_order() {
     let mut f = Fixture::new();
     let snapshot = vec![workspace(1, 2, true)];

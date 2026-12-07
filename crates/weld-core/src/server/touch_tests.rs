@@ -53,7 +53,6 @@ fn bind_touch(f: &mut Fixture, seat: usize) {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn a_late_peer_touch_binding_cannot_split_an_active_fallback_gesture() {
     let (mut f, windows) = setup(true);
     event(&mut f, 1, windows[0], down(1));
@@ -107,7 +106,6 @@ fn down(id: u64) -> TouchEvent {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn destroying_a_contact_subsurface_cancels_the_gesture() {
     let (mut f, _) = setup(false);
     bind_touch(&mut f, 1);
@@ -159,7 +157,6 @@ fn destroying_a_contact_subsurface_cancels_the_gesture() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn retirement_flushes_a_final_up_waiting_for_its_frame() {
     let (mut f, windows) = setup(false);
     bind_touch(&mut f, 1);
@@ -191,7 +188,6 @@ fn retirement_flushes_a_final_up_waiting_for_its_frame() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn native_contacts_keep_separate_targets_and_cancel_after_a_completed_frame() {
     let (mut f, windows) = setup(false);
     bind_touch(&mut f, 1);
@@ -278,7 +274,6 @@ fn native_contacts_keep_separate_targets_and_cancel_after_a_completed_frame() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn fallback_keeps_only_the_primary_contact_and_pins_mode_until_all_fingers_lift() {
     let (mut f, windows) = setup(true);
     event(&mut f, 1, windows[0], down(1));
@@ -322,7 +317,6 @@ fn fallback_keeps_only_the_primary_contact_and_pins_mode_until_all_fingers_lift(
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn disconnect_cancels_only_its_controller_and_surface_removal_cancels_native_context() {
     let (mut f, windows) = setup(false);
     bind_touch(&mut f, 1);

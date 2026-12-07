@@ -10,7 +10,6 @@ use smithay::{
 };
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn cursor_frames_complete_across_focus_changes_without_window_presentation() {
     let mut f = Fixture::new();
     let root = f.surface(301);

@@ -102,7 +102,6 @@ fn window(id: u64) -> DesktopWindow {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn switcher_inventory_requests_and_closed_handles() {
     let mut f = Fixture::new();
     assert!(f.observer.desktop_windows.manager.is_none());
@@ -194,7 +193,6 @@ fn switcher_inventory_requests_and_closed_handles() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn switcher_stop_keeps_existing_handles_and_destroy_does_not_reannounce() {
     let mut f = Fixture::new();
     f.server.publish_desktop_windows(vec![window(1), window(2)]);
@@ -231,7 +229,6 @@ fn switcher_stop_keeps_existing_handles_and_destroy_does_not_reannounce() {
 }
 
 #[test]
-#[ignore = "native socket fixture requires XDG_RUNTIME_DIR"]
 fn switcher_requests_are_bounded_desktop_seat_only_and_blocked_by_lock() {
     let mut f = Fixture::with_session_lock(true);
     f.server.publish_desktop_windows(vec![window(1)]);

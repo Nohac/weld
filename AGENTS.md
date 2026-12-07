@@ -22,9 +22,14 @@
 
 ## Code
 
-- Attempt to add a test for changed behavior.
-- Prefer integration tests for behavior across module boundaries and focused
-  unit tests for small, isolated policy logic.
+- Prefer high-leverage behavioral integration tests in `tests/*.rs` at real
+  boundaries over layer-by-layer unit tests or heuristic mocks.
+- Keep tests out of production files: use `tests/*.rs` for public contracts and
+  sibling test files (`#[cfg(test)] mod tests;`) when crate-internal invariants
+  (FSMs, geometry/math, protocol parsing, security checks) must be tested
+  directly. Avoid inline `#[cfg(test)] { ... }` blocks in production modules.
+- During architectural refactors, delete or replace tests coupled to obsolete
+  internal seams rather than preserving old structure to keep them passing.
 - Run the narrowest applicable checks before widening to the full suite.
 - Never assume a warning or failure is pre-existing without verifying it.
 - Do not build with the release profile unless asked or investigating

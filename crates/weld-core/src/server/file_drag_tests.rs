@@ -79,7 +79,6 @@ fn button(f: &mut Fixture, state: ButtonState) {
 }
 
 #[test]
-#[ignore = "uses a private Wayland socket; run serialized"]
 fn file_drag_starts_at_the_drm_cursor_before_motion_and_after_reactivation() {
     let mut f = Fixture::new();
     let output = OutputConfiguration::new(
@@ -115,7 +114,6 @@ fn file_drag_starts_at_the_drm_cursor_before_motion_and_after_reactivation() {
 }
 
 #[test]
-#[ignore = "uses a private Wayland socket; run serialized"]
 fn windowless_drag_offers_files_without_a_source_window_and_cleans_up_cancel() {
     let mut f = Fixture::new();
     let manager = f
@@ -204,7 +202,6 @@ fn windowless_drag_offers_files_without_a_source_window_and_cleans_up_cancel() {
 }
 
 #[test]
-#[ignore = "uses a private Wayland socket; run serialized"]
 fn file_drag_crosses_per_client_seats_without_moving_keyboard_focus() {
     let mut f = Fixture::new();
     let manager = f.observer.selection.manager.clone().expect("manager");
@@ -267,7 +264,6 @@ fn file_drag_crosses_per_client_seats_without_moving_keyboard_focus() {
 }
 
 #[test]
-#[ignore = "uses a private Wayland socket; run serialized"]
 fn toplevel_drag_tracks_mapping_destination_and_release() {
     let mut f = Fixture::new();
     let origin = f.surface(1801);
@@ -363,7 +359,6 @@ fn toplevel_drag_tracks_mapping_destination_and_release() {
 }
 
 #[test]
-#[ignore = "uses a private Wayland socket; run serialized"]
 fn toplevel_drag_rejects_duplicate_source_reservations() {
     let mut f = Fixture::new();
     let queue = f.queue.handle();
@@ -387,7 +382,6 @@ fn toplevel_drag_rejects_duplicate_source_reservations() {
 }
 
 #[test]
-#[ignore = "uses a private Wayland socket; run serialized"]
 fn kill_selection_consumes_clicks_and_checks_the_pick_location() {
     let mut f = Fixture::new();
     let root = f.surface(1901);

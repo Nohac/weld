@@ -88,7 +88,6 @@ use smithay::{
         shell::kde::decoration::KdeDecorationState,
         shell::xdg::{XdgShellState, decoration::XdgDecorationState},
         shm::ShmState,
-        socket::ListeningSocketSource,
         viewporter::ViewporterState,
     },
 };
@@ -380,36 +379,51 @@ impl ServerState {
             }
         }
 
-        let socket_name = requested_socket_name.unwrap_or(WELD_SOCKET_NAME);
-        let listening_socket = ListeningSocketSource::with_name(socket_name)
-            .with_context(|| {
-                format!(
-                    "failed to bind Weld Wayland socket {socket_name:?}; another compositor may already be using it"
-                )
-            })?;
-        let socket_name = listening_socket.socket_name().to_os_string();
+        let requested_socket_name = requested_socket_name.unwrap_or(WELD_SOCKET_NAME);
+        let listening_socket = if std::path::Path::new(requested_socket_name).is_absolute() {
+            smithay::reexports::wayland_server::ListeningSocket::bind_absolute(
+                requested_socket_name.into(),
+            )
+        } else {
+            smithay::reexports::wayland_server::ListeningSocket::bind(requested_socket_name)
+        }
+        .with_context(|| {
+            format!(
+                "failed to bind Weld Wayland socket {requested_socket_name:?}; another compositor may already be using it"
+            )
+        })?;
+        let socket_name = listening_socket.socket_name().map_or_else(
+            || OsString::from(requested_socket_name),
+            std::ffi::OsStr::to_os_string,
+        );
         loop_handle
-            .insert_source(listening_socket, move |client_stream, _, state| {
-                let _accept_span = tracing::trace_span!(
-                    target: crate::PROFILE_TARGET,
-                    "host_accept_wayland_client"
-                )
-                .entered();
-                let Some(client_id) = state.allocate_client_id() else {
-                    warn!("rejected a Wayland client because ClientId space is exhausted");
-                    return;
-                };
-                match state
-                    .display_handle
-                    .insert_client(client_stream, Arc::new(ClientState::new(client_id)))
-                {
-                    Ok(_) => tracing::trace!(
-                        target: crate::PROFILE_TARGET,
-                        "accepted Wayland client"
-                    ),
-                    Err(error) => warn!(%error, "rejected a Wayland client"),
-                }
-            })
+            .insert_source(
+                Generic::new(listening_socket, Interest::READ, Mode::Level),
+                move |_, socket, state| {
+                    while let Some(client_stream) = socket.accept()? {
+                        let _accept_span = tracing::trace_span!(
+                            target: crate::PROFILE_TARGET,
+                            "host_accept_wayland_client"
+                        )
+                        .entered();
+                        let Some(client_id) = state.allocate_client_id() else {
+                            warn!("rejected a Wayland client because ClientId space is exhausted");
+                            continue;
+                        };
+                        match state
+                            .display_handle
+                            .insert_client(client_stream, Arc::new(ClientState::new(client_id)))
+                        {
+                            Ok(_) => tracing::trace!(
+                                target: crate::PROFILE_TARGET,
+                                "accepted Wayland client"
+                            ),
+                            Err(error) => warn!(%error, "rejected a Wayland client"),
+                        }
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
             .context("failed to register the Wayland listening socket")?;
 
         loop_handle
