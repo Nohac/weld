@@ -468,10 +468,12 @@ impl NativeDriver<HostEvent> for DrmDriver {
         Ok(!self.exit_requested)
     }
     fn timeout(&self, now: Instant) -> std::time::Duration {
-        let mut timeout = self.frame_state.composition_timeout(now);
-        if self.input_pending {
-            timeout = timeout.min(self.next_input_update.saturating_duration_since(now));
-        }
+        let mut timeout = drm_input_timeout(
+            &self.frame_state,
+            self.input_pending,
+            self.next_input_update,
+            now,
+        );
         if self.target == SessionTarget::ActivePhysical
             && physical_scene_ready(&self.frame_state, now)
             && let Some(presentation_timeout) = self.presentation_schedule.timeout(now)
@@ -709,7 +711,7 @@ impl NativeDriver<HostEvent> for DrmDriver {
         self.next_input_update = match self.target {
             SessionTarget::ActivePhysical => self
                 .last_vblank_at
-                .map(|vblank| vblank + self.fastest_interval)
+                .map(|vblank| (vblank + self.fastest_interval).max(now))
                 .unwrap_or(now + self.fastest_interval),
             SessionTarget::InactiveOwned => now + self.fastest_interval,
         };
@@ -1131,6 +1133,23 @@ impl OutputScaleUpdate<'_> {
     }
 }
 
+fn drm_input_timeout(
+    frame_state: &FrameState,
+    input_pending: bool,
+    next_input_update: Instant,
+    now: Instant,
+) -> std::time::Duration {
+    let mut timeout = frame_state.composition_timeout(now);
+    // Only cap the timeout while waiting for `next_input_update` to arrive so
+    // `prepare_dispatch` can mark `frame_state` dirty. Once `now >= next_input_update`,
+    // `frame_state.composition_timeout(now)` already sleeps until `next_composition`
+    // without busy-spinning at `Duration::ZERO`.
+    if input_pending && now < next_input_update {
+        timeout = timeout.min(next_input_update.saturating_duration_since(now));
+    }
+    timeout
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -1321,5 +1340,32 @@ mod tests {
         assert!(frame_state.update_dirty());
         assert!(frame_state.composition_dirty());
         assert!(frame_state.present_needed());
+    }
+
+    #[test]
+    fn pending_input_after_next_input_update_waits_for_frame_deadline_without_spinning() {
+        let interval = Duration::from_millis(16);
+        let mut frame_state = FrameState::with_interval(interval);
+        let t0 = Instant::now();
+        frame_state.application_advanced(t0);
+        // Simulate prepare_dispatch marking update_dirty once now >= next_input_update.
+        frame_state.request_update();
+
+        let now = t0 + Duration::from_millis(5);
+        let stale_next_input = t0;
+        let timeout = super::drm_input_timeout(&frame_state, true, stale_next_input, now);
+        assert_eq!(
+            timeout,
+            Duration::from_millis(11),
+            "stale next_input_update must not clamp timeout to zero while waiting for next_composition"
+        );
+
+        let future_next_input = now + Duration::from_millis(4);
+        let capped = super::drm_input_timeout(&frame_state, true, future_next_input, now);
+        assert_eq!(
+            capped,
+            Duration::from_millis(4),
+            "future next_input_update still caps dispatch sleep"
+        );
     }
 }

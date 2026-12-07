@@ -240,15 +240,35 @@ pub struct GlobalShortcutRegistry {
     enabled_holds: HashSet<GlobalShortcutId>,
     suppressed: SeatModifiers,
     modifiers: SeatModifiers,
+    state_generation: u64,
 }
 
 impl GlobalShortcutRegistry {
+    /// Monotonic counter incremented whenever active holds, modes, or
+    /// suppressed modifiers change.
+    pub const fn state_generation(&self) -> u64 {
+        self.state_generation
+    }
+
     /// Whether the owner currently permits this modifier-only chord to activate.
     pub fn hold_enabled(&self, id: GlobalShortcutId) -> bool {
         self.enabled_holds.contains(&id)
     }
     fn update_holds(&mut self, modifiers: SeatModifiers) {
         self.modifiers = modifiers;
+        if self.enabled_holds.is_empty()
+            && self.held.is_empty()
+            && self.suppressed == SeatModifiers::default()
+        {
+            return;
+        }
+        let previous_suppressed = self.suppressed;
+        let previous_held_len = self.held.len();
+        let previous_held = if previous_held_len > 0 {
+            Some(self.held.clone())
+        } else {
+            None
+        };
         self.held.clear();
         for shortcut in &self.application_shortcuts {
             if shortcut.chord.trigger.is_none()
@@ -270,6 +290,13 @@ impl GlobalShortcutRegistry {
         self.suppressed.alt &= modifiers.alt;
         self.suppressed.shift &= modifiers.shift;
         self.suppressed.super_key &= modifiers.super_key;
+        let held_changed = match previous_held {
+            Some(previous) => previous != self.held,
+            None => !self.held.is_empty(),
+        };
+        if held_changed || self.suppressed != previous_suppressed {
+            self.state_generation = self.state_generation.wrapping_add(1);
+        }
     }
 
     /// Gate a modifier-only chord according to the current application context.
@@ -279,7 +306,9 @@ impl GlobalShortcutRegistry {
             self.update_holds(self.modifiers);
         } else {
             self.enabled_holds.remove(&id);
-            self.held.remove(&id);
+            if self.held.remove(&id) {
+                self.state_generation = self.state_generation.wrapping_add(1);
+            }
         }
     }
 
@@ -400,7 +429,10 @@ pub fn filter_global_shortcut_event(world: &mut World, event: &RawSeatEvent) -> 
                 && let Some((group, _)) = &shortcut.mode
                 && let Some(target) = &shortcut.switch_to
             {
-                shortcuts.active_modes.insert(*group, target.clone());
+                if shortcuts.active_modes.get(group) != Some(target) {
+                    shortcuts.active_modes.insert(*group, target.clone());
+                    shortcuts.state_generation = shortcuts.state_generation.wrapping_add(1);
+                }
             }
             matched.map(|shortcut| shortcut.id)
         }

@@ -5,14 +5,30 @@ use crate::input::{KeyboardMapper, KeyboardSettings, RawSeatEvent, RawSeatEventK
 use anyhow::Result;
 use smithay::input::keyboard::{KeyboardHandle, LedMapping, LedState, xkb};
 
+pub(super) fn led_mapping_for(mapper: &KeyboardMapper) -> LedMapping {
+    LedMapping::from_keymap(&mapper.xkb_state().get_keymap())
+}
+
+pub(super) fn modifier_bits_for(mapper: &KeyboardMapper) -> [u32; 4] {
+    let keymap = mapper.xkb_state().get_keymap();
+    [
+        xkb::MOD_NAME_CTRL,
+        xkb::MOD_NAME_ALT,
+        xkb::MOD_NAME_SHIFT,
+        xkb::MOD_NAME_LOGO,
+    ]
+    .map(|name| 1_u32.checked_shl(keymap.mod_get_index(name)).unwrap_or(0))
+}
+
 impl ServerState {
     pub(crate) fn keyboard_leds(&self) -> LedState {
-        let state = self.keyboard_mapper.xkb_state();
-        LedState::from_state(state, &LedMapping::from_keymap(&state.get_keymap()))
+        LedState::from_state(self.keyboard_mapper.xkb_state(), &self.keyboard_led_mapping)
     }
+
     pub(crate) fn resolve_input(&mut self, event: RawSeatEvent) -> RawSeatEvent {
         if matches!(event.event, RawSeatEventKind::HostFocusLost) {
             self.suppressed_local_modifiers = weld_input::SeatModifiers::default();
+            self.last_local_modifier_masks = None;
         }
         let event = self.keyboard_mapper.resolve(event);
         // Releases still update the active client after the press recipient has
@@ -21,9 +37,12 @@ impl ServerState {
             event.event,
             RawSeatEventKind::Keyboard { .. } | RawSeatEventKind::HostFocusLost
         ) {
-            let input = self.local_input.keyboard_binding.borrow().clone();
-            if let Some(input) = input {
-                self.synchronize_local_modifiers(&input);
+            let masks = self.desired_local_modifier_masks();
+            if self.last_local_modifier_masks != Some(masks) {
+                let input = self.local_input.keyboard_binding.borrow().clone();
+                if let Some(input) = input {
+                    self.synchronize_local_modifiers(&input);
+                }
             }
         }
         event
@@ -37,26 +56,37 @@ impl ServerState {
         }
     }
 
-    pub(super) fn apply_local_modifiers(&mut self, keyboard: &KeyboardHandle<Self>) {
+    fn desired_local_modifier_masks(&self) -> (u32, u32, u32, u32, u32, u32) {
         let state = self.keyboard_mapper.xkb_state();
-        let keymap = state.get_keymap();
         let suppressed = self.suppressed_local_modifiers;
-        let mask = [
-            (suppressed.control, xkb::MOD_NAME_CTRL),
-            (suppressed.alt, xkb::MOD_NAME_ALT),
-            (suppressed.shift, xkb::MOD_NAME_SHIFT),
-            (suppressed.super_key, xkb::MOD_NAME_LOGO),
-        ]
-        .into_iter()
-        .filter(|(enabled, _)| *enabled)
-        .filter_map(|(_, name)| 1_u32.checked_shl(keymap.mod_get_index(name)))
-        .fold(0, |mask, bit| mask | bit);
-        let depressed = state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & !mask;
-        let latched = state.serialize_mods(xkb::STATE_MODS_LATCHED) & !mask;
-        let locked = state.serialize_mods(xkb::STATE_MODS_LOCKED) & !mask;
-        let layout_depressed = state.serialize_layout(xkb::STATE_LAYOUT_DEPRESSED);
-        let layout_latched = state.serialize_layout(xkb::STATE_LAYOUT_LATCHED);
-        let layout_locked = state.serialize_layout(xkb::STATE_LAYOUT_LOCKED);
+        let [ctrl, alt, shift, super_key] = self.keyboard_modifier_bits;
+        let mut mask = 0_u32;
+        if suppressed.control {
+            mask |= ctrl;
+        }
+        if suppressed.alt {
+            mask |= alt;
+        }
+        if suppressed.shift {
+            mask |= shift;
+        }
+        if suppressed.super_key {
+            mask |= super_key;
+        }
+        (
+            state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & !mask,
+            state.serialize_mods(xkb::STATE_MODS_LATCHED) & !mask,
+            state.serialize_mods(xkb::STATE_MODS_LOCKED) & !mask,
+            state.serialize_layout(xkb::STATE_LAYOUT_DEPRESSED),
+            state.serialize_layout(xkb::STATE_LAYOUT_LATCHED),
+            state.serialize_layout(xkb::STATE_LAYOUT_LOCKED),
+        )
+    }
+
+    pub(super) fn apply_local_modifiers(&mut self, keyboard: &KeyboardHandle<Self>) {
+        let masks = self.desired_local_modifier_masks();
+        self.last_local_modifier_masks = Some(masks);
+        let (depressed, latched, locked, layout_depressed, layout_latched, layout_locked) = masks;
         keyboard.with_xkb_state(self, |mut context| {
             context.set_modifier_masks(
                 depressed,
@@ -74,6 +104,7 @@ impl ServerState {
             return;
         }
         self.suppressed_local_modifiers = modifiers;
+        self.last_local_modifier_masks = None;
         let input = self.local_input.keyboard_binding.borrow().clone();
         if let Some(input) = input {
             self.synchronize_local_modifiers(&input);
@@ -115,6 +146,9 @@ impl ServerState {
         for keyboard in keyboards {
             keyboard.set_keymap_from_string(self, keymap_text.clone())?;
         }
+        self.keyboard_led_mapping = led_mapping_for(&mapper);
+        self.keyboard_modifier_bits = modifier_bits_for(&mapper);
+        self.last_local_modifier_masks = None;
         self.keyboard_mapper = mapper;
         self.pending_keymap = None;
         tracing::info!("applied keyboard keymap");

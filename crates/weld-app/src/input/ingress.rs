@@ -2,11 +2,12 @@
 
 use std::collections::VecDeque;
 
-use bevy::ecs::world::World;
+use bevy::{ecs::world::World, input_focus::InputFocus};
 use weld_core::InputDisposition;
 
 use super::{
-    filter_global_shortcut_event, filter_pointer_shortcut_event, filter_virtual_terminal_event,
+    GlobalShortcutRegistry, filter_global_shortcut_event, filter_pointer_shortcut_event,
+    filter_virtual_terminal_event,
     raw::{InputPosition, RawSeatEvent, RawSeatEventKind},
     routing::PointerInteriorFastPath,
 };
@@ -24,10 +25,15 @@ pub(super) const INPUT_BURST_CAPACITY: usize = 64;
 /// client surface's [`PointerInteriorFastPath`], it is held in
 /// `deferred_interior_motion` instead of waking Bevy immediately and flushed
 /// before any discrete event or the next application update.
+///
+/// When no Bevy UI widget holds [`InputFocus`], unconsumed keyboard events that
+/// do not alter shortcut holds or modes are forwarded directly to the focused
+/// Wayland client without waking Bevy's policy schedule.
 pub(crate) struct ApplicationInputBuffer {
     events: VecDeque<RawSeatEvent>,
     deferred_interior_motion: Option<RawSeatEvent>,
     fast_path: Option<PointerInteriorFastPath>,
+    keyboard_fast_path: bool,
 }
 
 impl Default for ApplicationInputBuffer {
@@ -36,6 +42,7 @@ impl Default for ApplicationInputBuffer {
             events: VecDeque::with_capacity(INPUT_BURST_CAPACITY),
             deferred_interior_motion: None,
             fast_path: None,
+            keyboard_fast_path: false,
         }
     }
 }
@@ -46,9 +53,15 @@ impl ApplicationInputBuffer {
         world: &mut World,
         mut event: RawSeatEvent,
     ) -> InputDisposition {
+        let shortcut_gen_before = world
+            .get_resource::<GlobalShortcutRegistry>()
+            .map(GlobalShortcutRegistry::state_generation);
         let consumed = filter_global_shortcut_event(world, &event)
             | filter_virtual_terminal_event(world, &event)
             | filter_pointer_shortcut_event(world, &event);
+        let shortcut_gen_after = world
+            .get_resource::<GlobalShortcutRegistry>()
+            .map(GlobalShortcutRegistry::state_generation);
         if let RawSeatEventKind::PointerButton {
             position,
             button,
@@ -60,6 +73,17 @@ impl ApplicationInputBuffer {
                 time = event.time, ?position, ?button, ?state, consumed,
                 "host pointer button filtered"
             );
+        }
+        if !consumed
+            && self.events.is_empty()
+            && self.keyboard_fast_path
+            && shortcut_gen_before == shortcut_gen_after
+            && matches!(event.event, RawSeatEventKind::Keyboard { .. })
+            && world
+                .get_resource::<InputFocus>()
+                .is_none_or(|focus| focus.get().is_none())
+        {
+            return InputDisposition::forward_only();
         }
         if !consumed
             && self.events.is_empty()
@@ -111,6 +135,9 @@ impl ApplicationInputBuffer {
 
     pub(crate) fn refresh_fast_path(&mut self, world: &World) {
         self.fast_path = PointerInteriorFastPath::compute(world);
+        self.keyboard_fast_path = world
+            .get_resource::<InputFocus>()
+            .is_none_or(|focus| focus.get().is_none());
     }
 
     pub(crate) fn invalidate_fast_path(&mut self) {
@@ -315,5 +342,82 @@ mod tests {
             input.events,
             VecDeque::from([motion(50.0, 4), button(ButtonState::Pressed, 5)])
         );
+    }
+
+    #[test]
+    fn unconsumed_keyboard_events_forward_without_waking_unless_ui_focus_or_shortcut() {
+        use crate::input::{
+            GlobalShortcut, GlobalShortcutAppExt, GlobalShortcutModifiers, GlobalShortcutPlugin,
+        };
+        use bevy::{app::App, input::keyboard::KeyCode};
+
+        let mut app = App::new();
+        app.add_plugins(GlobalShortcutPlugin)
+            .init_resource::<InputFocus>()
+            .register_global_shortcut(GlobalShortcut::new(
+                KeyCode::KeyF,
+                GlobalShortcutModifiers::super_key(),
+            ));
+
+        let mut input = ApplicationInputBuffer::default();
+        input.refresh_fast_path(app.world());
+
+        let key = |keycode, state, time| {
+            RawSeatEvent::new(
+                RawSeatEventKind::Keyboard {
+                    keycode: crate::input::raw::LinuxKeycode(keycode),
+                    logical_key: None,
+                    state,
+                },
+                time,
+            )
+        };
+
+        // Plain typing keys forward directly without waking Bevy or buffering.
+        assert_eq!(
+            input.enqueue(
+                app.world_mut(),
+                key(30, weld_core::input::KeyboardKeyState::Pressed, 1)
+            ),
+            InputDisposition::forward_only()
+        );
+        assert_eq!(
+            input.enqueue(
+                app.world_mut(),
+                key(30, weld_core::input::KeyboardKeyState::Released, 2)
+            ),
+            InputDisposition::forward_only()
+        );
+        assert_eq!(input.len(), 0);
+
+        // Matching a global shortcut still consumes and wakes Bevy.
+        assert_eq!(
+            input.enqueue(
+                app.world_mut(),
+                key(125, weld_core::input::KeyboardKeyState::Pressed, 3)
+            ),
+            InputDisposition::forward_only()
+        );
+        assert_eq!(
+            input.enqueue(
+                app.world_mut(),
+                key(33, weld_core::input::KeyboardKeyState::Pressed, 4)
+            ),
+            InputDisposition::consume()
+        );
+        assert_eq!(input.len(), 1);
+        input.events.clear();
+
+        // When a Bevy UI widget holds InputFocus, keyboard events wake Bevy.
+        let focused = app.world_mut().spawn_empty().id();
+        app.insert_resource(InputFocus::from_entity(focused));
+        assert_eq!(
+            input.enqueue(
+                app.world_mut(),
+                key(30, weld_core::input::KeyboardKeyState::Pressed, 5)
+            ),
+            InputDisposition::forward_and_wake()
+        );
+        assert_eq!(input.len(), 1);
     }
 }
