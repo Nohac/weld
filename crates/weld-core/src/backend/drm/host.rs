@@ -337,8 +337,6 @@ pub(super) fn run(
         })
         .collect::<Vec<_>>();
     let owned_frames = Vec::with_capacity(selected_outputs.len());
-    let input_pending = false;
-    let next_input_update = Instant::now();
     let next_remote_service = Instant::now();
     let last_vblank_at = None;
     let output_vblank_at = HashMap::new();
@@ -367,8 +365,6 @@ pub(super) fn run(
         target,
         owned_request,
         owned_frames,
-        input_pending,
-        next_input_update,
         next_remote_service,
         last_vblank_at,
         output_vblank_at,
@@ -403,8 +399,6 @@ struct DrmDriver {
     target: SessionTarget,
     owned_request: Vec<CompositionOutputRequest>,
     owned_frames: Vec<CompositionOutputFrame>,
-    input_pending: bool,
-    next_input_update: Instant,
     next_remote_service: Instant,
     last_vblank_at: Option<Instant>,
     output_vblank_at: HashMap<crate::OutputId, Instant>,
@@ -417,6 +411,16 @@ struct DrmDriver {
 }
 
 impl DrmDriver {
+    fn next_input_earliest(&self, now: Instant) -> Instant {
+        match self.target {
+            SessionTarget::ActivePhysical => self
+                .last_vblank_at
+                .map(|vblank| (vblank + self.fastest_interval).max(now))
+                .unwrap_or(now + self.fastest_interval),
+            SessionTarget::InactiveOwned => now + self.fastest_interval,
+        }
+    }
+
     fn dispatch_desktop_input(
         &mut self,
         state: &mut HostState<HostEvent>,
@@ -426,7 +430,10 @@ impl DrmDriver {
         let route = state.clients.active_pointer_route();
         let mut event = state.data.server.constrain_local_input(event, route);
         if state.data.server.dispatch_desktop_drag_input(&event) {
-            self.input_pending |= state.data.server.kill_selection_pending();
+            if state.data.server.kill_selection_pending() {
+                let earliest = self.next_input_earliest(Instant::now());
+                self.frame_state.defer_input_wake(earliest);
+            }
             return;
         }
         if let RawSeatEventKind::PointerMotion { position, .. } = &mut event.event {
@@ -449,7 +456,8 @@ impl DrmDriver {
             state.data.server.apply_pending_client_work();
         }
         if disposition.wake_policy {
-            self.input_pending = true;
+            let earliest = self.next_input_earliest(Instant::now());
+            self.frame_state.defer_input_wake(earliest);
         }
     }
 }
@@ -475,19 +483,11 @@ impl NativeDriver<HostEvent> for DrmDriver {
         if let Some(settings) = app.take_pointer_device_settings() {
             self.input.configure_devices(settings);
         }
-        let now = Instant::now();
-        if self.input_pending && now >= self.next_input_update {
-            self.frame_state.request_update();
-        }
+        self.frame_state.poll_input_wake(Instant::now());
         Ok(!self.exit_requested)
     }
     fn timeout(&self, now: Instant) -> std::time::Duration {
-        let mut timeout = drm_input_timeout(
-            &self.frame_state,
-            self.input_pending,
-            self.next_input_update,
-            now,
-        );
+        let mut timeout = self.frame_state.composition_timeout(now);
         if self.target == SessionTarget::ActivePhysical
             && physical_scene_ready(&self.frame_state, now)
             && let Some(presentation_timeout) = self.presentation_schedule.timeout(now)
@@ -590,10 +590,6 @@ impl NativeDriver<HostEvent> for DrmDriver {
                         match self.target {
                             SessionTarget::ActivePhysical => {
                                 self.frame_state.physical_frame_retired();
-                                if self.input_pending {
-                                    self.frame_state.request_update();
-                                    self.next_input_update = vblank_at + self.fastest_interval;
-                                }
                             }
                             SessionTarget::InactiveOwned => self.frame_state.presented(),
                         }
@@ -718,17 +714,8 @@ impl NativeDriver<HostEvent> for DrmDriver {
         &mut self,
         state: &mut HostState<HostEvent>,
         application: &mut dyn ApplicationHost,
-        frame: &mut PolicyFrame,
+        _frame: &mut PolicyFrame,
     ) -> Result<bool> {
-        let now = frame.now;
-        self.input_pending = false;
-        self.next_input_update = match self.target {
-            SessionTarget::ActivePhysical => self
-                .last_vblank_at
-                .map(|vblank| (vblank + self.fastest_interval).max(now))
-                .unwrap_or(now + self.fastest_interval),
-            SessionTarget::InactiveOwned => now + self.fastest_interval,
-        };
         if let Some(settings) = application.take_output_settings() {
             super::output::warn_unmatched_outputs(
                 &settings,
@@ -1150,23 +1137,6 @@ impl OutputScaleUpdate<'_> {
     }
 }
 
-fn drm_input_timeout(
-    frame_state: &FrameState,
-    input_pending: bool,
-    next_input_update: Instant,
-    now: Instant,
-) -> std::time::Duration {
-    let mut timeout = frame_state.composition_timeout(now);
-    // Only cap the timeout while waiting for `next_input_update` to arrive so
-    // `prepare_dispatch` can mark `frame_state` dirty. Once `now >= next_input_update`,
-    // `frame_state.composition_timeout(now)` already sleeps until `next_composition`
-    // without busy-spinning at `Duration::ZERO`.
-    if input_pending && now < next_input_update {
-        timeout = timeout.min(next_input_update.saturating_duration_since(now));
-    }
-    timeout
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -1373,24 +1343,27 @@ mod tests {
         let mut frame_state = FrameState::with_interval(interval);
         let t0 = Instant::now();
         frame_state.application_advanced(t0);
-        // Simulate prepare_dispatch marking update_dirty once now >= next_input_update.
-        frame_state.request_update();
 
         let now = t0 + Duration::from_millis(5);
-        let stale_next_input = t0;
-        let timeout = super::drm_input_timeout(&frame_state, true, stale_next_input, now);
+        frame_state.defer_input_wake(t0);
+        frame_state.poll_input_wake(now);
         assert_eq!(
-            timeout,
+            frame_state.composition_timeout(now),
             Duration::from_millis(11),
-            "stale next_input_update must not clamp timeout to zero while waiting for next_composition"
+            "promoted input wake must sleep until frame deadline without spinning at zero"
         );
 
-        let future_next_input = now + Duration::from_millis(4);
-        let capped = super::drm_input_timeout(&frame_state, true, future_next_input, now);
+        let mut waiting = FrameState::with_interval(interval);
+        for _ in 0..5 {
+            waiting.composition_rendered(t0);
+        }
+        waiting.presented();
+        let future_earliest = now + Duration::from_millis(4);
+        waiting.defer_input_wake(future_earliest);
         assert_eq!(
-            capped,
+            waiting.composition_timeout(now),
             Duration::from_millis(4),
-            "future next_input_update still caps dispatch sleep"
+            "deferred input wake still caps idle sleep until its earliest instant"
         );
     }
 }

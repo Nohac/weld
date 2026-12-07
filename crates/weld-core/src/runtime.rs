@@ -310,13 +310,84 @@ fn configure_client_command(
         .env("XCURSOR_SIZE", cursor.size().to_string());
 }
 
+/// Pending policy and composition work in [`FrameState`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingWork {
+    /// No policy update or composition is queued.
+    Idle,
+    /// The latest composition is complete and presentable; `remaining`
+    /// additional settled policy+compose passes are scheduled for later frames.
+    Settling { remaining: u8 },
+    /// Composition is dirty without requiring a Bevy policy update;
+    /// `settle_after` settled passes remain once this composition finishes.
+    ComposeOnly { settle_after: u8 },
+    /// A policy update is dirty without forcing composition unless redraw fires.
+    PolicyOnly,
+    /// Both policy and composition are dirty for this frame; `settle_after`
+    /// settled passes remain once this composition finishes.
+    PolicyAndCompose { settle_after: u8 },
+}
+
+/// Whether the most recently rendered frame (or hardware cursor) still needs presentation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PresentDemand {
+    Clean,
+    Needed,
+}
+
+/// Frame-interval pacing gate for [`PendingWork`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PacingGate {
+    Ready,
+    WaitingUntil(Instant),
+}
+
+impl PacingGate {
+    fn is_ready(self, now: Instant) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::WaitingUntil(deadline) => deadline <= now,
+        }
+    }
+
+    fn timeout(self, now: Instant, max_interval: Duration) -> Duration {
+        match self {
+            Self::Ready => Duration::ZERO,
+            Self::WaitingUntil(deadline) => {
+                deadline.saturating_duration_since(now).min(max_interval)
+            }
+        }
+    }
+}
+
+/// Deferred DRM input wake waiting to promote into [`PendingWork::PolicyOnly`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputWakeGate {
+    Idle,
+    Pending { earliest: Instant },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FrameEvent {
+    RequestPresent,
+    RequestUpdate,
+    RequestContent,
+    RequestComposition,
+    RequestSettledComposition,
+    DeferInputWake { earliest: Instant },
+    PollInputWake { now: Instant },
+    ApplicationAdvanced { now: Instant },
+    CompositionRendered { now: Instant },
+    Presented,
+    PhysicalFrameRetired,
+}
+
 #[derive(Debug)]
 pub(crate) struct FrameState {
-    update_dirty: bool,
-    composition_dirty: bool,
-    settle_compositions_remaining: u8,
-    present_needed: bool,
-    next_composition: Option<Instant>,
+    work: PendingWork,
+    present: PresentDemand,
+    pacing: PacingGate,
+    input_wake: InputWakeGate,
     frame_interval: Duration,
 }
 
@@ -329,50 +400,156 @@ impl Default for FrameState {
 impl FrameState {
     pub(crate) fn with_interval(frame_interval: Duration) -> Self {
         Self {
-            update_dirty: true,
-            composition_dirty: true,
             // Bevy's own winit runner forces five startup updates because
             // plugin startup, layout, extraction, and GPU asset preparation
             // need not settle in one pass. Weld drives those stages manually.
-            settle_compositions_remaining: BEVY_SETTLE_COMPOSITIONS,
-            present_needed: true,
-            next_composition: None,
+            work: PendingWork::PolicyAndCompose {
+                settle_after: BEVY_SETTLE_COMPOSITIONS,
+            },
+            present: PresentDemand::Needed,
+            pacing: PacingGate::Ready,
+            input_wake: InputWakeGate::Idle,
             frame_interval,
         }
     }
+
+    pub(crate) fn apply(&mut self, event: FrameEvent) {
+        match event {
+            FrameEvent::RequestPresent => {
+                self.present = PresentDemand::Needed;
+            }
+            FrameEvent::RequestUpdate => {
+                self.work = match self.work {
+                    PendingWork::Idle => PendingWork::PolicyOnly,
+                    PendingWork::Settling { remaining } => PendingWork::PolicyAndCompose {
+                        settle_after: remaining,
+                    },
+                    PendingWork::ComposeOnly { settle_after } => {
+                        PendingWork::PolicyAndCompose { settle_after }
+                    }
+                    PendingWork::PolicyOnly => PendingWork::PolicyOnly,
+                    PendingWork::PolicyAndCompose { settle_after } => {
+                        PendingWork::PolicyAndCompose { settle_after }
+                    }
+                };
+            }
+            FrameEvent::RequestContent => {
+                self.work = match self.work {
+                    PendingWork::Idle => PendingWork::ComposeOnly { settle_after: 0 },
+                    PendingWork::Settling { remaining } => PendingWork::ComposeOnly {
+                        settle_after: remaining,
+                    },
+                    PendingWork::ComposeOnly { settle_after } => {
+                        PendingWork::ComposeOnly { settle_after }
+                    }
+                    PendingWork::PolicyOnly => PendingWork::PolicyAndCompose { settle_after: 0 },
+                    PendingWork::PolicyAndCompose { settle_after } => {
+                        PendingWork::PolicyAndCompose { settle_after }
+                    }
+                };
+            }
+            FrameEvent::RequestComposition => {
+                let settle_after = self.settle_compositions_remaining();
+                self.work = PendingWork::PolicyAndCompose { settle_after };
+            }
+            FrameEvent::RequestSettledComposition => {
+                self.work = PendingWork::PolicyAndCompose {
+                    settle_after: BEVY_SETTLE_COMPOSITIONS,
+                };
+            }
+            FrameEvent::DeferInputWake { earliest } => {
+                if matches!(self.input_wake, InputWakeGate::Idle) {
+                    self.input_wake = InputWakeGate::Pending { earliest };
+                }
+            }
+            FrameEvent::PollInputWake { now } => {
+                if let InputWakeGate::Pending { earliest } = self.input_wake
+                    && now >= earliest
+                {
+                    self.input_wake = InputWakeGate::Idle;
+                    self.apply(FrameEvent::RequestUpdate);
+                }
+            }
+            FrameEvent::ApplicationAdvanced { now } => {
+                self.work = match self.work {
+                    PendingWork::Idle | PendingWork::PolicyOnly => PendingWork::Idle,
+                    PendingWork::Settling { remaining } => PendingWork::Settling { remaining },
+                    PendingWork::ComposeOnly { settle_after }
+                    | PendingWork::PolicyAndCompose { settle_after } => {
+                        PendingWork::ComposeOnly { settle_after }
+                    }
+                };
+                self.pacing = PacingGate::WaitingUntil(now + self.frame_interval);
+                self.input_wake = InputWakeGate::Idle;
+            }
+            FrameEvent::CompositionRendered { now } => {
+                let next_settle = self.settle_compositions_remaining().saturating_sub(1);
+                self.work = if next_settle > 0 {
+                    PendingWork::Settling {
+                        remaining: next_settle,
+                    }
+                } else {
+                    PendingWork::Idle
+                };
+                self.present = PresentDemand::Needed;
+                self.pacing = PacingGate::WaitingUntil(now + self.frame_interval);
+            }
+            FrameEvent::Presented => {
+                self.present = PresentDemand::Clean;
+            }
+            FrameEvent::PhysicalFrameRetired => {
+                self.present = PresentDemand::Clean;
+                self.pacing = PacingGate::Ready;
+                if matches!(self.input_wake, InputWakeGate::Pending { .. }) {
+                    self.input_wake = InputWakeGate::Idle;
+                    self.apply(FrameEvent::RequestUpdate);
+                }
+            }
+        }
+    }
+
     pub(crate) const fn update_dirty(&self) -> bool {
-        self.update_dirty
+        matches!(
+            self.work,
+            PendingWork::PolicyOnly | PendingWork::PolicyAndCompose { .. }
+        )
     }
 
     pub(crate) const fn composition_dirty(&self) -> bool {
-        self.composition_dirty
+        matches!(
+            self.work,
+            PendingWork::ComposeOnly { .. } | PendingWork::PolicyAndCompose { .. }
+        )
     }
 
     #[cfg(test)]
     pub(crate) const fn present_needed(&self) -> bool {
-        self.present_needed
+        matches!(self.present, PresentDemand::Needed)
     }
 
-    #[cfg(test)]
     pub(crate) const fn settle_compositions_remaining(&self) -> u8 {
-        self.settle_compositions_remaining
+        match self.work {
+            PendingWork::Idle | PendingWork::PolicyOnly => 0,
+            PendingWork::Settling { remaining } => remaining,
+            PendingWork::ComposeOnly { settle_after }
+            | PendingWork::PolicyAndCompose { settle_after } => settle_after,
+        }
     }
 
     pub(crate) const fn presentation_due(&self) -> bool {
-        self.present_needed && !self.composition_dirty
+        matches!(self.present, PresentDemand::Needed) && !self.composition_dirty()
     }
 
     pub(crate) fn request_update(&mut self) {
-        self.update_dirty = true;
+        self.apply(FrameEvent::RequestUpdate);
     }
 
     pub(crate) fn request_composition(&mut self) {
-        self.update_dirty = true;
-        self.composition_dirty = true;
+        self.apply(FrameEvent::RequestComposition);
     }
 
     pub(crate) fn request_content(&mut self) {
-        self.composition_dirty = true;
+        self.apply(FrameEvent::RequestContent);
     }
 
     /// Request enough paced compositions for deferred Bevy work to settle.
@@ -380,63 +557,70 @@ impl FrameState {
     /// Structural changes such as newly mapped surface trees can span main
     /// schedules, render extraction, asset preparation, and the GPU queue.
     pub(crate) fn request_settled_composition(&mut self) {
-        self.update_dirty = true;
-        self.composition_dirty = true;
-        self.settle_compositions_remaining = BEVY_SETTLE_COMPOSITIONS;
+        self.apply(FrameEvent::RequestSettledComposition);
     }
 
     pub(crate) fn request_present(&mut self) {
-        self.present_needed = true;
+        self.apply(FrameEvent::RequestPresent);
+    }
+
+    pub(crate) fn defer_input_wake(&mut self, earliest: Instant) {
+        self.apply(FrameEvent::DeferInputWake { earliest });
+    }
+
+    pub(crate) fn poll_input_wake(&mut self, now: Instant) {
+        self.apply(FrameEvent::PollInputWake { now });
     }
 
     pub(crate) fn update_due(&self, now: Instant) -> bool {
-        (self.update_dirty || self.settle_compositions_remaining > 0)
-            && self.next_composition.is_none_or(|deadline| deadline <= now)
+        matches!(
+            self.work,
+            PendingWork::PolicyOnly
+                | PendingWork::PolicyAndCompose { .. }
+                | PendingWork::Settling { .. }
+        ) && self.pacing.is_ready(now)
     }
 
     pub(crate) fn composition_due(&self, now: Instant) -> bool {
-        self.composition_pending() && self.next_composition.is_none_or(|deadline| deadline <= now)
+        matches!(
+            self.work,
+            PendingWork::ComposeOnly { .. }
+                | PendingWork::PolicyAndCompose { .. }
+                | PendingWork::Settling { .. }
+        ) && self.pacing.is_ready(now)
     }
 
     pub(crate) fn composition_timeout(&self, now: Instant) -> Duration {
-        if !self.work_pending() {
-            return MAINTENANCE_INTERVAL;
+        let mut timeout = if self.work_pending() {
+            self.pacing.timeout(now, self.frame_interval)
+        } else {
+            MAINTENANCE_INTERVAL
+        };
+        if let InputWakeGate::Pending { earliest } = self.input_wake {
+            timeout = timeout.min(earliest.saturating_duration_since(now));
         }
-        self.next_composition
-            .map(|deadline| deadline.saturating_duration_since(now))
-            .unwrap_or(Duration::ZERO)
-            .min(self.frame_interval)
+        timeout
     }
 
     pub(crate) fn application_advanced(&mut self, now: Instant) {
-        self.update_dirty = false;
-        self.next_composition = Some(now + self.frame_interval);
+        self.apply(FrameEvent::ApplicationAdvanced { now });
     }
 
     pub(crate) fn composition_rendered(&mut self, now: Instant) {
-        self.update_dirty = false;
-        self.composition_dirty = false;
-        self.settle_compositions_remaining = self.settle_compositions_remaining.saturating_sub(1);
-        self.present_needed = true;
-        self.next_composition = Some(now + self.frame_interval);
+        self.apply(FrameEvent::CompositionRendered { now });
     }
 
     pub(crate) fn presented(&mut self) {
-        self.present_needed = false;
+        self.apply(FrameEvent::Presented);
     }
 
     /// Retires a physical frame and makes its vblank the next pacing origin.
     pub(crate) fn physical_frame_retired(&mut self) {
-        self.present_needed = false;
-        self.next_composition = None;
-    }
-
-    const fn composition_pending(&self) -> bool {
-        self.composition_dirty || self.settle_compositions_remaining > 0
+        self.apply(FrameEvent::PhysicalFrameRetired);
     }
 
     const fn work_pending(&self) -> bool {
-        self.update_dirty || self.composition_pending()
+        !matches!(self.work, PendingWork::Idle)
     }
 }
 
@@ -616,5 +800,64 @@ mod frame_state_tests {
 
         assert!(!state.work_pending());
         assert_eq!(state.composition_timeout(now), super::MAINTENANCE_INTERVAL);
+    }
+
+    #[test]
+    fn deferred_input_wake_promotes_on_retirement_and_respects_pacing_gate() {
+        let interval = Duration::from_millis(16);
+        let rendered_at = Instant::now();
+        let mut state = FrameState::with_interval(interval);
+        for _ in 0..5 {
+            state.composition_rendered(rendered_at);
+        }
+        state.presented();
+
+        let input_ready = rendered_at + Duration::from_millis(4);
+        state.defer_input_wake(input_ready);
+        // Before earliest wake, timeout is bounded by earliest input wake.
+        assert_eq!(
+            state.composition_timeout(rendered_at),
+            Duration::from_millis(4)
+        );
+        // Once earliest wake is reached, polling promotes to PolicyOnly without
+        // causing a zero-timeout spin while the frame pacing gate is still waiting.
+        state.poll_input_wake(input_ready);
+        assert!(!state.update_due(input_ready));
+        assert_eq!(
+            state.composition_timeout(input_ready),
+            Duration::from_millis(12)
+        );
+
+        // Retiring a physical frame clears the pacing gate and promotes pending input.
+        let mut retirement_state = FrameState::with_interval(interval);
+        for _ in 0..5 {
+            retirement_state.composition_rendered(rendered_at);
+        }
+        retirement_state.presented();
+        retirement_state.defer_input_wake(rendered_at + Duration::from_millis(8));
+        retirement_state.physical_frame_retired();
+        assert!(retirement_state.update_due(input_ready));
+        assert!(!retirement_state.composition_due(input_ready));
+    }
+
+    #[test]
+    fn application_advanced_while_compose_pending_preserves_composition_and_settle_count() {
+        let interval = Duration::from_millis(16);
+        let now = Instant::now();
+        let mut state = FrameState::with_interval(interval);
+        state.request_settled_composition();
+        assert!(state.update_due(now));
+        assert!(state.composition_due(now));
+
+        // Advancing policy alone (e.g. while a physical output is busy) keeps
+        // composition and its settle count intact.
+        state.application_advanced(now);
+        assert!(!state.update_due(now + interval));
+        assert!(state.composition_due(now + interval));
+
+        state.composition_rendered(now + interval);
+        assert!(state.present_needed());
+        assert!(state.work_pending());
+        assert!(state.composition_due(now + interval * 2));
     }
 }
