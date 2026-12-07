@@ -277,7 +277,7 @@ impl Dispatch2<ZwlrForeignToplevelHandleV1, ServerState> for HandleData {
                 surface: self.surface,
                 action,
             });
-            state.presentation_requested = true;
+            state.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
         }
     }
 

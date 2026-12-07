@@ -165,7 +165,7 @@ impl ServerState {
         });
         pointer.set_grab(self, grab, SERIAL_COUNTER.next_serial(), Focus::Clear);
         self.file_drag_motion(self.event_time());
-        self.presentation_requested = true;
+        self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
         Ok(())
     }
 
@@ -206,7 +206,7 @@ impl ServerState {
                     pointer.frame(self);
                 }
             }
-            self.presentation_requested = true;
+            self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
             self.restore_file_drag_pointer();
         }
     }
@@ -226,7 +226,7 @@ impl ServerState {
             .is_some_and(|active| !active.source.dragging.load(Ordering::Acquire))
         {
             self.file_drag.active = None;
-            self.presentation_requested = true;
+            self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
             self.restore_file_drag_pointer();
         }
     }

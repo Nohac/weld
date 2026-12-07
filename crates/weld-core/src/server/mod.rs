@@ -148,6 +148,43 @@ impl CommittedSurfaceSet {
     }
 }
 
+/// Server-side presentation demand driven by explicit protocol events.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PresentationDemand {
+    #[default]
+    Idle,
+    /// A client committed content, frame callbacks, or protocol state requiring presentation.
+    Requested,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PresentationDemandEvent {
+    SurfaceCommitted,
+    LayerLayoutChanged,
+    ProtocolStateChanged,
+    CallbacksRestored,
+    CallbacksStaged,
+}
+
+impl PresentationDemand {
+    pub(super) fn apply(&mut self, event: PresentationDemandEvent) {
+        *self = match (*self, event) {
+            (
+                _,
+                PresentationDemandEvent::SurfaceCommitted
+                | PresentationDemandEvent::LayerLayoutChanged
+                | PresentationDemandEvent::ProtocolStateChanged
+                | PresentationDemandEvent::CallbacksRestored,
+            ) => Self::Requested,
+            (_, PresentationDemandEvent::CallbacksStaged) => Self::Idle,
+        };
+    }
+
+    pub(crate) const fn is_requested(self) -> bool {
+        matches!(self, Self::Requested)
+    }
+}
+
 /// Smithay state kept outside Bevy's ECS world.
 pub struct ServerState {
     // Taken only while dispatch runs callbacks borrowing this state.
@@ -210,7 +247,7 @@ pub struct ServerState {
     legacy_key_repeat: LegacyKeyRepeat,
     pending_resizes: PendingResizeRequests,
     pending_surface_events: WaylandClientBridge,
-    presentation_requested: bool,
+    presentation_demand: PresentationDemand,
     next_presentation_id: u64,
     staged_frame_callbacks: VecDeque<(u64, Vec<presentation::SurfaceCallbacks>)>,
     dirty_callback_roots: HashSet<SurfaceId>,
@@ -490,7 +527,7 @@ impl ServerState {
             legacy_key_repeat: LegacyKeyRepeat::default(),
             pending_resizes: PendingResizeRequests::default(),
             pending_surface_events: client_bridge,
-            presentation_requested: false,
+            presentation_demand: PresentationDemand::Idle,
             next_presentation_id: 1,
             staged_frame_callbacks: VecDeque::new(),
             dirty_callback_roots: HashSet::new(),
@@ -674,8 +711,16 @@ impl ServerState {
         std::mem::take(&mut self.completed_dmabuf_uses)
     }
 
+    pub(super) fn record_presentation_event(&mut self, event: PresentationDemandEvent) {
+        self.presentation_demand.apply(event);
+    }
+
+    pub(crate) const fn presentation_demand(&self) -> PresentationDemand {
+        self.presentation_demand
+    }
+
     pub const fn presentation_requested(&self) -> bool {
-        self.presentation_requested
+        self.presentation_demand.is_requested()
     }
 
     pub fn flush_clients(&mut self) {

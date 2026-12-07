@@ -286,7 +286,9 @@ impl Dispatch2<ExtWorkspaceManagerV1, ServerState> for ManagerData {
                         && state.workspaces.committed.len() < MAX_COMMITTED_TRANSACTIONS
                     {
                         state.workspaces.committed.push_back(pending);
-                        state.presentation_requested = true;
+                        state.record_presentation_event(
+                            super::PresentationDemandEvent::ProtocolStateChanged,
+                        );
                     }
                 }
             }

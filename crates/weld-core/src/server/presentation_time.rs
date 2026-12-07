@@ -108,6 +108,7 @@ impl ServerState {
         mut snapshot: super::PendingSurfaceTreeSnapshot,
     ) {
         self.committed_since_present.record(surface);
+        self.record_presentation_event(super::PresentationDemandEvent::SurfaceCommitted);
         if snapshot.has_frame_callbacks {
             self.dirty_callback_roots.insert(surface);
         }

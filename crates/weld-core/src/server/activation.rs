@@ -66,6 +66,6 @@ impl ServerState {
                 hints: window.hints,
             })),
         });
-        self.presentation_requested = true;
+        self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
     }
 }

@@ -286,7 +286,7 @@ impl ServerState {
                     group.restore();
                 }
             }
-            self.presentation_requested = true;
+            self.record_presentation_event(super::PresentationDemandEvent::CallbacksRestored);
             // Current (not yet staged) callbacks need native composition too.
             let pending = self
                 .mapped_frame_root(surface)

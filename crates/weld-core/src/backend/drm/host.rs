@@ -81,20 +81,34 @@ enum CompositionRoute {
     },
 }
 
-#[derive(Default)]
-struct FrameCallbackReadiness(bool);
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum FrameCallbackState {
+    #[default]
+    Idle,
+    ReadyToStage,
+}
 
-impl FrameCallbackReadiness {
-    fn composition_rendered(&mut self, presentation_requested: bool) {
-        self.0 |= presentation_requested;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameCallbackEvent {
+    CompositionScheduled(crate::server::PresentationDemand),
+    FrameSettled(crate::server::PresentationDemand),
+}
+
+impl FrameCallbackState {
+    fn apply(&mut self, event: FrameCallbackEvent) {
+        use crate::server::PresentationDemand;
+        *self = match (*self, event) {
+            (_, FrameCallbackEvent::CompositionScheduled(PresentationDemand::Requested)) => {
+                Self::ReadyToStage
+            }
+            (state, FrameCallbackEvent::CompositionScheduled(PresentationDemand::Idle)) => state,
+            (_, FrameCallbackEvent::FrameSettled(PresentationDemand::Idle)) => Self::Idle,
+            (state, FrameCallbackEvent::FrameSettled(PresentationDemand::Requested)) => state,
+        };
     }
 
-    const fn can_stage(&self) -> bool {
-        self.0
-    }
-
-    fn reconcile(&mut self, presentation_requested: bool) {
-        self.0 &= presentation_requested;
+    const fn can_stage(self) -> bool {
+        matches!(self, Self::ReadyToStage)
     }
 }
 
@@ -329,7 +343,7 @@ pub(super) fn run(
     let last_vblank_at = None;
     let output_vblank_at = HashMap::new();
     let output_vblank_sequence = HashMap::new();
-    let frame_callbacks = FrameCallbackReadiness::default();
+    let frame_callbacks = FrameCallbackState::default();
     let exit_requested = false;
 
     info!(
@@ -395,7 +409,7 @@ struct DrmDriver {
     last_vblank_at: Option<Instant>,
     output_vblank_at: HashMap<crate::OutputId, Instant>,
     output_vblank_sequence: HashMap<crate::OutputId, u32>,
-    frame_callbacks: FrameCallbackReadiness,
+    frame_callbacks: FrameCallbackState,
     exit_requested: bool,
     started_at: Instant,
     remote_debug_enabled: bool,
@@ -901,7 +915,9 @@ impl NativeDriver<HostEvent> for DrmDriver {
             }
         } else if frame.work.render_composition {
             self.frame_callbacks
-                .composition_rendered(state.data.server.presentation_requested());
+                .apply(FrameCallbackEvent::CompositionScheduled(
+                    state.data.server.presentation_demand(),
+                ));
             match composition_route(self.target, capture_ready) {
                 CompositionRoute::Owned {
                     complete_callbacks,
@@ -1011,8 +1027,9 @@ impl NativeDriver<HostEvent> for DrmDriver {
         } else if frame.work.advance_main {
             self.frame_state.application_advanced(now);
         }
-        self.frame_callbacks
-            .reconcile(state.data.server.presentation_requested());
+        self.frame_callbacks.apply(FrameCallbackEvent::FrameSettled(
+            state.data.server.presentation_demand(),
+        ));
 
         if frame.redraw {
             self.frame_state.request_composition();
@@ -1157,9 +1174,9 @@ mod tests {
     use crate::runtime::{FrameState, IterationWork};
 
     use super::{
-        CompositionRoute, FrameCallbackReadiness, PhysicalRenderOutcome, PresentationSchedule,
-        SessionTarget, apply_physical_outcome, composition_route, physical_scene_ready,
-        primary_output_index,
+        CompositionRoute, FrameCallbackEvent, FrameCallbackState, PhysicalRenderOutcome,
+        PresentationSchedule, SessionTarget, apply_physical_outcome, composition_route,
+        physical_scene_ready, primary_output_index,
     };
 
     #[test]
@@ -1281,17 +1298,25 @@ mod tests {
 
     #[test]
     fn frame_callbacks_wait_for_composition_and_remain_ready_until_staged() {
-        let mut readiness = FrameCallbackReadiness::default();
-        readiness.reconcile(true);
-        assert!(!readiness.can_stage());
+        use crate::server::PresentationDemand;
 
-        readiness.composition_rendered(true);
-        assert!(readiness.can_stage());
-        readiness.reconcile(true);
-        assert!(readiness.can_stage());
+        let mut state = FrameCallbackState::default();
+        state.apply(FrameCallbackEvent::FrameSettled(
+            PresentationDemand::Requested,
+        ));
+        assert!(!state.can_stage());
 
-        readiness.reconcile(false);
-        assert!(!readiness.can_stage());
+        state.apply(FrameCallbackEvent::CompositionScheduled(
+            PresentationDemand::Requested,
+        ));
+        assert!(state.can_stage());
+        state.apply(FrameCallbackEvent::FrameSettled(
+            PresentationDemand::Requested,
+        ));
+        assert!(state.can_stage());
+
+        state.apply(FrameCallbackEvent::FrameSettled(PresentationDemand::Idle));
+        assert!(!state.can_stage());
     }
 
     #[test]

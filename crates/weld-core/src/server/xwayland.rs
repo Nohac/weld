@@ -514,7 +514,7 @@ impl XWaylandShellHandler for ServerState {
         if committed_buffer {
             self.update_surface_tree(id, &surface);
         }
-        self.presentation_requested = true;
+        self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
     }
 }
 

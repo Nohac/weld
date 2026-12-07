@@ -23,7 +23,7 @@ impl ServerState {
     pub(crate) fn begin_kill_selection(&mut self) -> Result<()> {
         self.check_desktop_pointer_available()?;
         self.kill_selection = KillSelection::Armed;
-        self.presentation_requested = true;
+        self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
         Ok(())
     }
 
@@ -38,7 +38,7 @@ impl ServerState {
     pub(super) fn cancel_kill_selection(&mut self) {
         if self.kill_selection_active() {
             self.kill_selection = KillSelection::Idle;
-            self.presentation_requested = true;
+            self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
         }
     }
 

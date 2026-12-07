@@ -630,7 +630,7 @@ impl ServerState {
     }
 
     pub(crate) fn stage_frame_callbacks(&mut self) -> u64 {
-        self.presentation_requested = false;
+        self.record_presentation_event(super::PresentationDemandEvent::CallbacksStaged);
         let presentation_id = self.next_presentation_id;
         self.next_presentation_id = self.next_presentation_id.saturating_add(1);
         let mut callbacks = Vec::new();
@@ -900,7 +900,6 @@ impl CompositorHandler for ServerState {
             )
         });
         if detached && toplevel.tree.client_mapped(&root) {
-            self.presentation_requested = true;
             self.update_surface_tree(surface_id, &root);
             return;
         }
@@ -922,7 +921,6 @@ impl CompositorHandler for ServerState {
             }
             return;
         }
-        self.presentation_requested = true;
         self.update_surface_tree(surface_id, &root);
     }
 
@@ -944,7 +942,6 @@ impl CompositorHandler for ServerState {
             return;
         };
         let snapshot = toplevel.tree.remove_surface(&root, surface);
-        self.presentation_requested = true;
         self.publish_surface_snapshot(surface_id, snapshot);
     }
 }
@@ -1122,7 +1119,7 @@ impl ServerState {
                     weld_client::ToplevelStateRequestKind::Fullscreen(enabled),
                 ),
             });
-            self.presentation_requested = true;
+            self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
         }
     }
 }

@@ -155,7 +155,6 @@ impl ServerState {
         // SurfaceTreeState::update so neither traversal can recursively lock a
         // surface's MultiCache entry.
         self.publish_popup_layout(root);
-        self.presentation_requested = true;
         self.publish_surface_snapshot(surface_id, snapshot);
         true
     }
@@ -169,7 +168,6 @@ impl ServerState {
             return true;
         };
         let snapshot = popup.tree.remove_surface(root, removed);
-        self.presentation_requested = true;
         self.publish_surface_snapshot(surface_id, snapshot);
         true
     }
@@ -183,7 +181,7 @@ impl ServerState {
         self.retire_input_target(id, self.event_time());
         self.clear_input_focus_for_surface(wl_surface, self.event_time());
         self.leave_all_outputs(wl_surface);
-        self.presentation_requested = true;
+        self.record_presentation_event(super::PresentationDemandEvent::ProtocolStateChanged);
         self.pending_surface_events.push_back(PendingSurfaceEvent {
             surface: id,
             kind: PendingSurfaceEventKind::Destroyed,
