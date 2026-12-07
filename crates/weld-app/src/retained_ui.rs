@@ -85,10 +85,30 @@ impl Default for RetainedUiSettings {
     }
 }
 
-#[derive(Resource, Default)]
-struct SceneChanges {
-    dirty: bool,
-    needs_settling: bool,
+#[derive(Resource, Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+enum SceneDiff {
+    #[default]
+    Unchanged,
+    /// Visual-only update (e.g. border color) extracted directly into the
+    /// current frame's vertices without introducing assets or pipelines to settle.
+    SinglePassRebuild,
+    /// Structural, asset, resource, or continuous update requiring follow-up
+    /// settling passes so newly spawned GPU assets and pipelines finish compiling.
+    StructuralRebuild,
+}
+
+impl SceneDiff {
+    fn escalate(&mut self, incoming: Self) {
+        *self = (*self).max(incoming);
+    }
+
+    const fn is_dirty(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+
+    const fn requires_settling(self) -> bool {
+        matches!(self, Self::StructuralRebuild)
+    }
 }
 
 /// Externally bound client-surface placeholder image IDs whose lifecycle is
@@ -96,12 +116,334 @@ struct SceneChanges {
 #[derive(Resource, Default)]
 struct IgnoredImageAssets(HashSet<AssetId<Image>>);
 
-#[derive(Resource)]
-struct PreparedUi {
-    rebuild: bool,
-    retain: bool,
-    settling: u8,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MainUiCheck {
+    Skip,
+    Run,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SettlementStatus {
+    #[default]
+    Settled,
+    NeedsFollowUp,
+}
+
+impl SettlementStatus {
+    pub(crate) const fn needs_follow_up(self) -> bool {
+        matches!(self, Self::NeedsFollowUp)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PipelineReadiness {
+    Ready,
+    Waiting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RenderDependencyObservation {
     images_tick: Option<Tick>,
+    pipelines: PipelineReadiness,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderDependencyDelta {
+    Stable,
+    ImagesChanged,
+    PipelinesWaiting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SettleRemaining {
+    OnePass,
+    TwoPasses,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModeChange {
+    Unchanged,
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreparationNeed {
+    Reuse,
+    Rebuild,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderReadiness {
+    /// Newly added assets, pipelines, or structural UI changes still require
+    /// follow-up full preparation passes before batches are safe to retain.
+    Settling {
+        images_tick: Option<Tick>,
+        remaining: SettleRemaining,
+    },
+    /// Render-world images and pipelines match the retained UI batches.
+    Ready { images_tick: Option<Tick> },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderReadinessEvent {
+    ExternalImagesSynced {
+        before: Option<Tick>,
+        after: Option<Tick>,
+    },
+    PrepareFrame {
+        scene: SceneDiff,
+        observation: RenderDependencyObservation,
+        mode_change: ModeChange,
+    },
+}
+
+impl RenderReadiness {
+    const fn initial() -> Self {
+        Self::Settling {
+            images_tick: None,
+            remaining: SettleRemaining::TwoPasses,
+        }
+    }
+
+    const fn images_tick(self) -> Option<Tick> {
+        match self {
+            Self::Settling { images_tick, .. } | Self::Ready { images_tick } => images_tick,
+        }
+    }
+
+    fn observe_delta(self, observation: RenderDependencyObservation) -> RenderDependencyDelta {
+        if observation.pipelines == PipelineReadiness::Waiting {
+            RenderDependencyDelta::PipelinesWaiting
+        } else if observation.images_tick != self.images_tick() {
+            RenderDependencyDelta::ImagesChanged
+        } else {
+            RenderDependencyDelta::Stable
+        }
+    }
+
+    fn settlement_status(self, observation: RenderDependencyObservation) -> SettlementStatus {
+        match (self, self.observe_delta(observation)) {
+            (Self::Ready { .. }, RenderDependencyDelta::Stable) => SettlementStatus::Settled,
+            _ => SettlementStatus::NeedsFollowUp,
+        }
+    }
+
+    fn apply(&mut self, event: RenderReadinessEvent) -> PreparationNeed {
+        match event {
+            RenderReadinessEvent::ExternalImagesSynced { before, after } => {
+                if self.images_tick() == before {
+                    *self = match *self {
+                        Self::Settling { remaining, .. } => Self::Settling {
+                            images_tick: after,
+                            remaining,
+                        },
+                        Self::Ready { .. } => Self::Ready { images_tick: after },
+                    };
+                }
+                PreparationNeed::Reuse
+            }
+            RenderReadinessEvent::PrepareFrame {
+                scene,
+                observation,
+                mode_change,
+            } => {
+                let delta = self.observe_delta(observation);
+                let render_dirty =
+                    delta != RenderDependencyDelta::Stable || mode_change == ModeChange::Changed;
+                let reset_settling = scene.requires_settling() || render_dirty;
+                let next_before_consume = if reset_settling {
+                    Self::Settling {
+                        images_tick: observation.images_tick,
+                        remaining: SettleRemaining::TwoPasses,
+                    }
+                } else {
+                    match *self {
+                        Self::Settling { remaining, .. } => Self::Settling {
+                            images_tick: observation.images_tick,
+                            remaining,
+                        },
+                        Self::Ready { .. } => Self::Ready {
+                            images_tick: observation.images_tick,
+                        },
+                    }
+                };
+                let need = match next_before_consume {
+                    Self::Settling { .. } => PreparationNeed::Rebuild,
+                    Self::Ready { .. } => {
+                        if scene.is_dirty() {
+                            PreparationNeed::Rebuild
+                        } else {
+                            PreparationNeed::Reuse
+                        }
+                    }
+                };
+                *self = match next_before_consume {
+                    Self::Settling {
+                        images_tick,
+                        remaining: SettleRemaining::TwoPasses,
+                    } => Self::Settling {
+                        images_tick,
+                        remaining: SettleRemaining::OnePass,
+                    },
+                    Self::Settling {
+                        images_tick,
+                        remaining: SettleRemaining::OnePass,
+                    }
+                    | Self::Ready { images_tick } => Self::Ready { images_tick },
+                };
+                need
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetainedUiMode {
+    Disabled,
+    Enabled,
+}
+
+impl RetainedUiMode {
+    const fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameExecution {
+    Rebuild,
+    Reuse,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderPassOutcome {
+    NativeReplayed,
+    RenderAppReused,
+    Rebuilt,
+}
+
+#[derive(Resource, Clone, Copy, Debug, Eq, PartialEq)]
+enum PreparedUi {
+    /// Retained UI is disabled: rebuild and clear batches every frame.
+    Bypass { readiness: RenderReadiness },
+    /// Retained UI is enabled and this frame rebuilds and retains batches.
+    RetainedRebuild { readiness: RenderReadiness },
+    /// Retained UI is enabled and this frame reuses previously retained batches.
+    RetainedReuse { readiness: RenderReadiness },
+}
+
+impl PreparedUi {
+    const fn initial() -> Self {
+        Self::Bypass {
+            readiness: RenderReadiness::initial(),
+        }
+    }
+
+    const fn reset_for_mode(mode: RetainedUiMode) -> Self {
+        match mode {
+            RetainedUiMode::Disabled => Self::Bypass {
+                readiness: RenderReadiness::initial(),
+            },
+            RetainedUiMode::Enabled => Self::RetainedRebuild {
+                readiness: RenderReadiness::initial(),
+            },
+        }
+    }
+
+    const fn mode(self) -> RetainedUiMode {
+        match self {
+            Self::Bypass { .. } => RetainedUiMode::Disabled,
+            Self::RetainedRebuild { .. } | Self::RetainedReuse { .. } => RetainedUiMode::Enabled,
+        }
+    }
+
+    const fn readiness(self) -> RenderReadiness {
+        match self {
+            Self::Bypass { readiness }
+            | Self::RetainedRebuild { readiness }
+            | Self::RetainedReuse { readiness } => readiness,
+        }
+    }
+
+    fn readiness_mut(&mut self) -> &mut RenderReadiness {
+        match self {
+            Self::Bypass { readiness }
+            | Self::RetainedRebuild { readiness }
+            | Self::RetainedReuse { readiness } => readiness,
+        }
+    }
+
+    const fn needs_preparation(self) -> bool {
+        matches!(self, Self::Bypass { .. } | Self::RetainedRebuild { .. })
+    }
+
+    const fn retains_preparation(self) -> bool {
+        matches!(self, Self::RetainedRebuild { .. })
+    }
+
+    const fn clears_batches(self) -> bool {
+        matches!(self, Self::Bypass { .. })
+    }
+
+    fn sync_external_images(&mut self, before: Option<Tick>, after: Option<Tick>) {
+        self.readiness_mut()
+            .apply(RenderReadinessEvent::ExternalImagesSynced { before, after });
+    }
+
+    fn prepare_frame(
+        &mut self,
+        mode: RetainedUiMode,
+        scene: SceneDiff,
+        observation: RenderDependencyObservation,
+    ) -> FrameExecution {
+        let mode_change = if self.mode() == mode {
+            ModeChange::Unchanged
+        } else {
+            ModeChange::Changed
+        };
+        let mut readiness = self.readiness();
+        let need = readiness.apply(RenderReadinessEvent::PrepareFrame {
+            scene,
+            observation,
+            mode_change,
+        });
+        match (mode, need) {
+            (RetainedUiMode::Disabled, _) => {
+                *self = Self::Bypass { readiness };
+                FrameExecution::Rebuild
+            }
+            (RetainedUiMode::Enabled, PreparationNeed::Rebuild) => {
+                *self = Self::RetainedRebuild { readiness };
+                FrameExecution::Rebuild
+            }
+            (RetainedUiMode::Enabled, PreparationNeed::Reuse) => {
+                *self = Self::RetainedReuse { readiness };
+                FrameExecution::Reuse
+            }
+        }
+    }
+}
+
+fn observe_render_dependencies(world: &World) -> RenderDependencyObservation {
+    let images_tick = world
+        .get_resource_ref::<RenderAssets<GpuImage>>()
+        .map(|images| images.last_changed());
+    let pipelines = if world
+        .get_resource::<PipelineCache>()
+        .is_some_and(|cache| cache.waiting_pipelines().next().is_some())
+    {
+        PipelineReadiness::Waiting
+    } else {
+        PipelineReadiness::Ready
+    };
+    RenderDependencyObservation {
+        images_tick,
+        pipelines,
+    }
 }
 
 #[derive(Component)]
@@ -123,7 +465,7 @@ pub(crate) fn install(app: &mut App) {
         detect_resource::<ClearColor>,
     ));
     app.init_resource::<RetainedUiSettings>()
-        .init_resource::<SceneChanges>()
+        .init_resource::<SceneDiff>()
         .init_resource::<IgnoredImageAssets>()
         .init_resource::<RetainedUiStats>()
         .add_schedule(check);
@@ -132,12 +474,7 @@ pub(crate) fn install(app: &mut App) {
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
-    render_app.insert_resource(PreparedUi {
-        rebuild: true,
-        retain: false,
-        settling: 2,
-        images_tick: None,
-    });
+    render_app.insert_resource(PreparedUi::initial());
     for set in [
         RenderUiSystems::ExtractChanges,
         RenderUiSystems::ExtractCameraViews,
@@ -198,7 +535,7 @@ pub(crate) fn configure_batch_cleanup(app: &mut App) -> Result<()> {
             schedule.add_systems(
                 clear_batches
                     .in_set(RenderSystems::Cleanup)
-                    .run_if(|state: Res<PreparedUi>| !state.retain),
+                    .run_if(|state: Res<PreparedUi>| state.clears_batches()),
             );
             Ok(())
         })
@@ -222,10 +559,8 @@ pub(crate) fn acknowledge_external_gpu_images(app: &mut App, before: Option<Tick
         .world()
         .get_resource_ref::<RenderAssets<GpuImage>>()
         .map(|images| images.last_changed());
-    if let Some(mut state) = render_app.world_mut().get_resource_mut::<PreparedUi>()
-        && state.images_tick == before
-    {
-        state.images_tick = after;
+    if let Some(mut state) = render_app.world_mut().get_resource_mut::<PreparedUi>() {
+        state.sync_external_images(before, after);
     }
 }
 
@@ -233,14 +568,13 @@ fn detect_image_assets(
     messages: Option<Res<Messages<AssetEvent<Image>>>>,
     mut cursor: Local<MessageCursor<AssetEvent<Image>>>,
     mut ignored: Option<ResMut<IgnoredImageAssets>>,
-    mut changes: ResMut<SceneChanges>,
+    mut diff: ResMut<SceneDiff>,
 ) {
     let Some(messages) = messages else {
         return;
     };
     if cursor.missed_messages(&messages) > 0 {
-        changes.dirty = true;
-        changes.needs_settling = true;
+        diff.escalate(SceneDiff::StructuralRebuild);
         tracing::trace!(target: "weld_render_cache", asset = std::any::type_name::<Image>(), "UI asset events overflowed");
     }
     for event in cursor.read(&messages) {
@@ -261,8 +595,7 @@ fn detect_image_assets(
         if external {
             continue;
         }
-        changes.dirty = true;
-        changes.needs_settling = true;
+        diff.escalate(SceneDiff::StructuralRebuild);
         tracing::trace!(target: "weld_render_cache", asset = std::any::type_name::<Image>(), "UI asset changed");
     }
 }
@@ -270,29 +603,39 @@ fn detect_image_assets(
 fn detect_assets<A: Asset>(
     messages: Option<Res<Messages<AssetEvent<A>>>>,
     mut cursor: Local<MessageCursor<AssetEvent<A>>>,
-    mut changes: ResMut<SceneChanges>,
+    mut diff: ResMut<SceneDiff>,
 ) {
     if let Some(messages) = messages {
         if cursor.len(&messages) > 0 || cursor.missed_messages(&messages) > 0 {
-            changes.dirty = true;
-            changes.needs_settling = true;
+            diff.escalate(SceneDiff::StructuralRebuild);
             tracing::trace!(target: "weld_render_cache", asset = std::any::type_name::<A>(), "UI asset changed");
         }
         cursor.clear(&messages);
     }
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum ResourcePresence {
+    #[default]
+    Absent,
+    Present,
+}
+
 fn detect_resource<R: Resource>(
     resource: Option<Res<R>>,
-    mut present: Local<bool>,
-    mut changes: ResMut<SceneChanges>,
+    mut presence: Local<ResourcePresence>,
+    mut diff: ResMut<SceneDiff>,
 ) {
-    if resource.as_ref().is_some_and(|value| value.is_changed()) || resource.is_some() != *present {
-        changes.dirty = true;
-        changes.needs_settling = true;
+    let current = if resource.is_some() {
+        ResourcePresence::Present
+    } else {
+        ResourcePresence::Absent
+    };
+    if resource.as_ref().is_some_and(|value| value.is_changed()) || current != *presence {
+        diff.escalate(SceneDiff::StructuralRebuild);
         tracing::trace!(target: "weld_render_cache", resource = std::any::type_name::<R>(), "UI dependency changed");
     }
-    *present = resource.is_some();
+    *presence = current;
 }
 
 type VisualEntities<'w, 's> = Query<
@@ -347,7 +690,7 @@ fn detect_components(
     components: &Components,
     ticks: SystemChangeTick,
     mut counts: Local<(usize, usize)>,
-    mut changes: ResMut<SceneChanges>,
+    mut diff: ResMut<SceneDiff>,
     continuous: Query<(), ContinuousRender>,
 ) {
     // Bevy rewrites propagation intermediates every update. Their final computed
@@ -374,28 +717,31 @@ fn detect_components(
                 .get_change_ticks_by_id(component)
                 .is_some_and(|change| change.is_changed(ticks.last_run(), ticks.this_run()))
             {
-                changes.dirty = true;
                 // Border colors are extracted directly into the current frame's
                 // vertices. They introduce no assets or pipelines to settle.
-                changes.needs_settling |= Some(component) != border_color;
+                let next = if Some(component) == border_color {
+                    SceneDiff::SinglePassRebuild
+                } else {
+                    SceneDiff::StructuralRebuild
+                };
+                diff.escalate(next);
                 tracing::trace!(target: "weld_render_cache", component = ?components.get_info(component).map(|info| info.name()), "UI dependency changed");
             }
         }
     }
     if current != *counts || !continuous.is_empty() {
-        changes.dirty = true;
-        changes.needs_settling = true;
+        diff.escalate(SceneDiff::StructuralRebuild);
         tracing::trace!(target: "weld_render_cache", structural = (current != *counts), continuous = !continuous.is_empty(), "UI preparation requirement");
     }
     *counts = current;
 }
 
 fn needs_preparation(state: Res<PreparedUi>) -> bool {
-    state.rebuild
+    state.needs_preparation()
 }
 
 fn retains_preparation(state: Res<PreparedUi>) -> bool {
-    state.rebuild && state.retain
+    state.retains_preparation()
 }
 
 fn retain_entities(mut commands: Commands, entities: Query<Entity, With<TemporaryRenderEntity>>) {
@@ -412,22 +758,17 @@ pub(crate) fn has_pending_text_layout(world: &mut World) -> bool {
     RetainedUiReaders::new(world).has_pending_text_layout(world)
 }
 
-pub(crate) fn needs_settlement(app: &App) -> bool {
+pub(crate) fn settlement_status(app: &App) -> SettlementStatus {
     let Some(render_app) = app.get_sub_app(RenderApp) else {
-        return false;
+        return SettlementStatus::Settled;
     };
     let world = render_app.world();
     let Some(state) = world.get_resource::<PreparedUi>() else {
-        return false;
+        return SettlementStatus::Settled;
     };
-    let images_changed = world
-        .get_resource_ref::<RenderAssets<GpuImage>>()
-        .map(|images| images.last_changed())
-        != state.images_tick;
-    let pending_pipeline = world
-        .get_resource::<PipelineCache>()
-        .is_some_and(|cache| cache.waiting_pipelines().next().is_some());
-    state.settling > 0 || images_changed || pending_pipeline
+    state
+        .readiness()
+        .settlement_status(observe_render_dependencies(world))
 }
 
 fn retire_entities(world: &mut World) {
@@ -450,18 +791,14 @@ fn retire_entities(world: &mut World) {
 
 fn reset_renderer(world: &mut World) {
     retire_entities(world);
-    let retain = world.resource::<PreparedUi>().retain;
-    world.insert_resource(PreparedUi {
-        rebuild: true,
-        retain,
-        settling: 2,
-        images_tick: None,
-    });
+    let mode = world.resource::<PreparedUi>().mode();
+    world.insert_resource(PreparedUi::reset_for_mode(mode));
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn render(app: &mut App) -> Result<()> {
-    render_with_main_check(app, true)
+    let _ = render_with_main_check(app, MainUiCheck::Run)?;
+    Ok(())
 }
 
 type ReplayCameraQuery = (
@@ -703,68 +1040,78 @@ fn replay_prepared_ui_with_state(app: &mut App, state: &mut NativeReplayState) -
     true
 }
 
-pub(crate) fn render_with_main_check(app: &mut App, check_main_world: bool) -> Result<()> {
-    let changes = if check_main_world {
-        app.world_mut().run_schedule(CheckUiChanges);
-        std::mem::take(&mut *app.world_mut().resource_mut::<SceneChanges>())
-    } else {
-        SceneChanges::default()
+pub(crate) fn render_with_main_check(
+    app: &mut App,
+    check_main_world: MainUiCheck,
+) -> Result<SettlementStatus> {
+    let scene = match check_main_world {
+        MainUiCheck::Run => {
+            app.world_mut().run_schedule(CheckUiChanges);
+            std::mem::take(&mut *app.world_mut().resource_mut::<SceneDiff>())
+        }
+        MainUiCheck::Skip => SceneDiff::Unchanged,
     };
-    let enabled = app.world().resource::<RetainedUiSettings>().enabled;
+    let mode = RetainedUiMode::from_enabled(app.world().resource::<RetainedUiSettings>().enabled);
     let render_app = app
         .get_sub_app_mut(RenderApp)
         .context("retained UI requires RenderApp")?;
-    let images_tick = render_app
+    let observation = observe_render_dependencies(render_app.world());
+    let delta = render_app
         .world()
-        .get_resource_ref::<RenderAssets<GpuImage>>()
-        .map(|images| images.last_changed());
-    let pending_pipeline = render_app
-        .world()
-        .get_resource::<PipelineCache>()
-        .is_some_and(|cache| cache.waiting_pipelines().next().is_some());
-    let mut state = render_app.world_mut().resource_mut::<PreparedUi>();
-    let images_changed = state.images_tick != images_tick;
-    tracing::trace!(target: "weld_render_cache", scene_dirty = changes.dirty, pending_pipeline, images_changed, "UI render dependencies");
-    let render_dirty = pending_pipeline || images_changed || state.retain != enabled;
-    let dirty = changes.dirty || render_dirty;
-    state.images_tick = images_tick;
-    if changes.needs_settling || render_dirty {
-        state.settling = 2;
-    }
-    state.rebuild = !enabled || dirty || state.settling > 0;
-    state.retain = enabled;
-    state.settling = state.settling.saturating_sub(1);
-    let rebuild = state.rebuild;
-    if rebuild {
+        .resource::<PreparedUi>()
+        .readiness()
+        .observe_delta(observation);
+    tracing::trace!(
+        target: "weld_render_cache",
+        ?scene,
+        ?delta,
+        ?mode,
+        "UI render dependencies"
+    );
+    let execution = render_app
+        .world_mut()
+        .resource_mut::<PreparedUi>()
+        .prepare_frame(mode, scene, observation);
+    if execution == FrameExecution::Rebuild {
         retire_entities(render_app.world_mut());
     }
-    tracing::trace!(target: "weld_render_cache", rebuild, dirty, "UI preparation decision");
-    let native_replayed = !rebuild && try_replay_prepared_ui(app);
-    if !native_replayed {
-        app.update_sub_app_by_label(RenderApp);
-    }
-    let rebuild = if native_replayed {
-        false
-    } else {
-        app.sub_app(RenderApp)
-            .world()
-            .resource::<PreparedUi>()
-            .rebuild
+    tracing::trace!(target: "weld_render_cache", ?execution, ?scene, "UI preparation decision");
+    let outcome = match execution {
+        FrameExecution::Reuse if try_replay_prepared_ui(app) => RenderPassOutcome::NativeReplayed,
+        FrameExecution::Reuse | FrameExecution::Rebuild => {
+            app.update_sub_app_by_label(RenderApp);
+            if app
+                .sub_app(RenderApp)
+                .world()
+                .resource::<PreparedUi>()
+                .needs_preparation()
+            {
+                RenderPassOutcome::Rebuilt
+            } else {
+                RenderPassOutcome::RenderAppReused
+            }
+        }
     };
     let mut stats = app.world_mut().resource_mut::<RetainedUiStats>();
-    stats.last_prepared = rebuild;
-    if rebuild {
-        stats.prepared_frames = stats.prepared_frames.saturating_add(1);
-    } else {
-        stats.reused_frames = stats.reused_frames.saturating_add(1);
-        if native_replayed {
+    match outcome {
+        RenderPassOutcome::Rebuilt => {
+            stats.last_prepared = true;
+            stats.prepared_frames = stats.prepared_frames.saturating_add(1);
+        }
+        RenderPassOutcome::RenderAppReused => {
+            stats.last_prepared = false;
+            stats.reused_frames = stats.reused_frames.saturating_add(1);
+        }
+        RenderPassOutcome::NativeReplayed => {
+            stats.last_prepared = false;
+            stats.reused_frames = stats.reused_frames.saturating_add(1);
             stats.native_replayed_frames = stats.native_replayed_frames.saturating_add(1);
         }
     }
-    if check_main_world {
+    if check_main_world == MainUiCheck::Run {
         app.world_mut().clear_trackers();
     }
-    Ok(())
+    Ok(settlement_status(app))
 }
 
 #[cfg(test)]
@@ -778,7 +1125,7 @@ mod tests {
     #[test]
     fn border_recolor_preserves_asset_and_structure_settlement() {
         let mut app = App::new();
-        app.init_resource::<SceneChanges>()
+        app.init_resource::<SceneDiff>()
             .init_resource::<Messages<AssetEvent<Image>>>()
             .add_systems(CheckUiChanges, (detect_components, detect_assets::<Image>));
         let entity = app
@@ -791,9 +1138,8 @@ mod tests {
             .expect("border")
             .set_all(Color::srgb(1., 0., 0.));
         app.world_mut().run_schedule(CheckUiChanges);
-        let changes = std::mem::take(&mut *app.world_mut().resource_mut::<SceneChanges>());
-        assert!(changes.dirty);
-        assert!(!changes.needs_settling);
+        let diff = std::mem::take(&mut *app.world_mut().resource_mut::<SceneDiff>());
+        assert_eq!(diff, SceneDiff::SinglePassRebuild);
 
         app.world_mut()
             .get_mut::<BorderColor>(entity)
@@ -805,19 +1151,19 @@ mod tests {
                 id: Default::default(),
             });
         app.world_mut().run_schedule(CheckUiChanges);
-        let changes = std::mem::take(&mut *app.world_mut().resource_mut::<SceneChanges>());
-        assert!(changes.dirty && changes.needs_settling);
+        let diff = std::mem::take(&mut *app.world_mut().resource_mut::<SceneDiff>());
+        assert_eq!(diff, SceneDiff::StructuralRebuild);
 
         app.world_mut().entity_mut(entity).remove::<BorderColor>();
         app.world_mut().run_schedule(CheckUiChanges);
-        let changes = app.world().resource::<SceneChanges>();
-        assert!(changes.dirty && changes.needs_settling);
+        let diff = *app.world().resource::<SceneDiff>();
+        assert_eq!(diff, SceneDiff::StructuralRebuild);
     }
 
     #[test]
     fn expired_asset_events_still_invalidate_the_cached_scene() {
         let mut app = App::new();
-        app.init_resource::<SceneChanges>()
+        app.init_resource::<SceneDiff>()
             .init_resource::<Messages<AssetEvent<Image>>>()
             .add_systems(CheckUiChanges, detect_assets::<Image>);
         assert!(!check(&mut app));
@@ -838,15 +1184,15 @@ mod tests {
 
     fn check(app: &mut App) -> bool {
         app.world_mut().run_schedule(CheckUiChanges);
-        let changes = std::mem::take(&mut *app.world_mut().resource_mut::<SceneChanges>());
+        let diff = std::mem::take(&mut *app.world_mut().resource_mut::<SceneDiff>());
         app.world_mut().clear_trackers();
-        changes.dirty
+        diff.is_dirty()
     }
 
     #[test]
     fn detects_style_and_removals_across_multiple_main_updates() {
         let mut app = App::new();
-        app.init_resource::<SceneChanges>()
+        app.init_resource::<SceneDiff>()
             .add_systems(CheckUiChanges, detect_components);
         let entity = app.world_mut().spawn((Node::default(), Style(0))).id();
         assert!(check(&mut app));
@@ -910,7 +1256,7 @@ mod tests {
     #[test]
     fn hover_picking_interaction_does_not_invalidate_retained_ui() {
         let mut app = App::new();
-        app.init_resource::<SceneChanges>()
+        app.init_resource::<SceneDiff>()
             .add_systems(CheckUiChanges, detect_components);
         let entity = app
             .world_mut()
@@ -941,7 +1287,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((bevy::app::TaskPoolPlugin::default(), AssetPlugin::default()))
             .init_asset::<Image>()
-            .init_resource::<SceneChanges>()
+            .init_resource::<SceneDiff>()
             .init_resource::<IgnoredImageAssets>()
             .add_systems(CheckUiChanges, detect_image_assets);
 
@@ -1004,5 +1350,95 @@ mod tests {
 
         world.despawn(entity);
         assert!(!readers.requires_main_update(&mut world));
+    }
+
+    #[test]
+    fn prepared_ui_state_machine_settles_reuses_and_tracks_external_images() {
+        let tick_a = Tick::new(1);
+        let tick_b = Tick::new(2);
+        let obs_a = RenderDependencyObservation {
+            images_tick: Some(tick_a),
+            pipelines: PipelineReadiness::Ready,
+        };
+        let obs_b = RenderDependencyObservation {
+            images_tick: Some(tick_b),
+            pipelines: PipelineReadiness::Ready,
+        };
+        let obs_waiting = RenderDependencyObservation {
+            images_tick: Some(tick_b),
+            pipelines: PipelineReadiness::Waiting,
+        };
+
+        let mut prepared = PreparedUi::initial();
+        assert!(prepared.clears_batches());
+
+        // Pass 1: enabling retained mode triggers two-pass settling and retains batches.
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Enabled, SceneDiff::Unchanged, obs_a),
+            FrameExecution::Rebuild
+        );
+        assert!(prepared.retains_preparation());
+        assert!(!prepared.clears_batches());
+        assert_eq!(
+            prepared.readiness().settlement_status(obs_a),
+            SettlementStatus::NeedsFollowUp
+        );
+
+        // Pass 2: finishes settling and becomes ready for reuse.
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Enabled, SceneDiff::Unchanged, obs_a),
+            FrameExecution::Rebuild
+        );
+        assert_eq!(
+            prepared.readiness().settlement_status(obs_a),
+            SettlementStatus::Settled
+        );
+
+        // Pass 3: unchanged scene reuses prepared batches.
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Enabled, SceneDiff::Unchanged, obs_a),
+            FrameExecution::Reuse
+        );
+        assert!(!prepared.needs_preparation());
+        assert!(!prepared.retains_preparation());
+
+        // Border recolor rebuilds once without re-entering settling.
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Enabled, SceneDiff::SinglePassRebuild, obs_a),
+            FrameExecution::Rebuild
+        );
+        assert_eq!(
+            prepared.readiness().settlement_status(obs_a),
+            SettlementStatus::Settled
+        );
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Enabled, SceneDiff::Unchanged, obs_a),
+            FrameExecution::Reuse
+        );
+
+        // External DMA-BUF rotation syncs images_tick without invalidating readiness.
+        prepared.sync_external_images(Some(tick_a), Some(tick_b));
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Enabled, SceneDiff::Unchanged, obs_b),
+            FrameExecution::Reuse
+        );
+
+        // Waiting pipelines force settling again.
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Enabled, SceneDiff::Unchanged, obs_waiting),
+            FrameExecution::Rebuild
+        );
+        assert_eq!(
+            prepared.readiness().settlement_status(obs_b),
+            SettlementStatus::NeedsFollowUp
+        );
+
+        // Disabling retained mode bypasses retention and restores batch cleanup.
+        assert_eq!(
+            prepared.prepare_frame(RetainedUiMode::Disabled, SceneDiff::Unchanged, obs_b),
+            FrameExecution::Rebuild
+        );
+        assert!(prepared.clears_batches());
+        assert!(!prepared.retains_preparation());
     }
 }

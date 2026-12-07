@@ -60,7 +60,7 @@ use crate::output::{
     OutputGeometry, OutputId, OutputInfo, OutputPlacement, OutputPosition, OutputPreferencesReader,
     PrimaryOutput, RendersOutput, WeldOutput,
 };
-use crate::retained_ui::RetainedUiReaders;
+use crate::retained_ui::{MainUiCheck, RetainedUiReaders, SettlementStatus};
 use crate::shm::ShmImages;
 use crate::surface::{
     HostSurfaceEvent, HostSurfaceEventKind, SampledCommitsReader, SurfaceAction,
@@ -97,6 +97,108 @@ const PRIMARY_OUTPUT_ID: OutputId = OutputId::new(1);
 #[cfg(feature = "test-support")]
 type BenchmarkPresentation = fn(&mut App, &[CompositionOutputFrame]) -> Result<bool>;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PresentationPhase {
+    #[default]
+    AwaitingIngress,
+    Prepared,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum AssetWakeState {
+    #[default]
+    Idle,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SurfaceIngressChange {
+    Unchanged,
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShellSyncEvent {
+    PresentationPrepared(SurfaceIngressChange),
+    AdvanceMainStarted,
+    RenderOutputsStarted,
+    MainWorldMutated,
+    SurfaceBindingsChanged,
+    AssetsPending,
+    RenderCompleted(SettlementStatus),
+}
+
+/// Coordinates per-frame presentation ingress, main-world UI dirty checking,
+/// asset policy wakes, and render settlement without scattered booleans.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ShellSyncState {
+    // A native frame selects jitter-buffered content once, even when ingress
+    // escalates that frame to a full application update.
+    presentation: PresentationPhase,
+    main_ui_check: MainUiCheck,
+    asset_wake: AssetWakeState,
+    settlement: SettlementStatus,
+}
+
+impl ShellSyncState {
+    const fn initial() -> Self {
+        Self {
+            presentation: PresentationPhase::AwaitingIngress,
+            main_ui_check: MainUiCheck::Run,
+            asset_wake: AssetWakeState::Idle,
+            settlement: SettlementStatus::Settled,
+        }
+    }
+
+    const fn presentation_prepared(self) -> bool {
+        matches!(self.presentation, PresentationPhase::Prepared)
+    }
+
+    fn apply(&mut self, event: ShellSyncEvent) {
+        match event {
+            ShellSyncEvent::PresentationPrepared(change) => {
+                self.presentation = PresentationPhase::Prepared;
+                if change == SurfaceIngressChange::Changed {
+                    self.main_ui_check = MainUiCheck::Run;
+                }
+            }
+            ShellSyncEvent::AdvanceMainStarted => {
+                self.presentation = PresentationPhase::AwaitingIngress;
+                self.main_ui_check = MainUiCheck::Run;
+                self.asset_wake = AssetWakeState::Idle;
+            }
+            ShellSyncEvent::RenderOutputsStarted => {
+                self.presentation = PresentationPhase::AwaitingIngress;
+            }
+            ShellSyncEvent::MainWorldMutated => {
+                self.main_ui_check = MainUiCheck::Run;
+            }
+            ShellSyncEvent::SurfaceBindingsChanged => {
+                self.main_ui_check = MainUiCheck::Run;
+                self.asset_wake = AssetWakeState::Pending;
+            }
+            ShellSyncEvent::AssetsPending => {
+                self.asset_wake = AssetWakeState::Pending;
+            }
+            ShellSyncEvent::RenderCompleted(status) => {
+                self.settlement = status;
+            }
+        }
+    }
+
+    fn take_main_ui_check(&mut self) -> MainUiCheck {
+        std::mem::replace(&mut self.main_ui_check, MainUiCheck::Skip)
+    }
+
+    fn take_asset_wake(&mut self) -> AssetWakeState {
+        std::mem::replace(&mut self.asset_wake, AssetWakeState::Idle)
+    }
+
+    fn take_settlement(&mut self) -> SettlementStatus {
+        std::mem::replace(&mut self.settlement, SettlementStatus::Settled)
+    }
+}
+
 pub struct AppShell {
     app: App,
     #[cfg(feature = "test-support")]
@@ -116,12 +218,7 @@ pub struct AppShell {
     shm_images: ShmImages,
     pending_surfaces: ClientPresentationInbox,
     local_presentation: LocalPresentationState,
-    // A native frame selects jitter-buffered content once, even when ingress
-    // escalates that frame to a full application update.
-    presentation_prepared: bool,
-    main_ui_check_needed: bool,
-    render_assets_pending: bool,
-    render_settlement_pending: bool,
+    sync: ShellSyncState,
     last_presentation_report: Option<Instant>,
     diagnostics: HashMap<
         ClientSourceId,
@@ -504,10 +601,7 @@ impl AppShell {
             dmabuf_importer,
             pending_surfaces,
             local_presentation: LocalPresentationState::default(),
-            presentation_prepared: false,
-            main_ui_check_needed: true,
-            render_assets_pending: false,
-            render_settlement_pending: false,
+            sync: ShellSyncState::initial(),
             last_presentation_report: None,
             diagnostics,
             cursor: CursorHostTracker::default(),
@@ -521,12 +615,10 @@ impl AppShell {
         let _advance_span =
             tracing::trace_span!(target: crate::PROFILE_TARGET, "weld_app_advance_composition")
                 .entered();
-        if !self.presentation_prepared {
+        if !self.sync.presentation_prepared() {
             self.prepare_presentation();
         }
-        self.presentation_prepared = false;
-        self.main_ui_check_needed = true;
-        self.render_assets_pending = false;
+        self.sync.apply(ShellSyncEvent::AdvanceMainStarted);
         enqueue_application_input_batch(self.app.world_mut(), &mut self.pending_input);
         set_input_update_time(self.app.world_mut(), input_time);
         let redraw = advance_main_app(&mut self.app, &mut self.redraw_requests);
@@ -573,12 +665,16 @@ impl AppShell {
                 "desktop presentation handoff observations");
             self.last_presentation_report = Some(now);
         }
-        self.presentation_prepared = true;
         let changed = crate::surface_impl::prepare_surface_events(self.app.world_mut());
         if changed {
             self.pending_input.invalidate_fast_path();
         }
-        self.main_ui_check_needed |= changed;
+        self.sync
+            .apply(ShellSyncEvent::PresentationPrepared(if changed {
+                SurfaceIngressChange::Changed
+            } else {
+                SurfaceIngressChange::Unchanged
+            }));
         changed
             || self.pending_surfaces.has_pending()
             || self
@@ -587,7 +683,7 @@ impl AppShell {
     }
 
     pub fn service_remote_debug(&mut self) {
-        self.main_ui_check_needed = true;
+        self.sync.apply(ShellSyncEvent::MainWorldMutated);
         let _ = self.app.world_mut().try_run_schedule(RemoteLast);
     }
 
@@ -609,7 +705,7 @@ impl AppShell {
         requests: &[CompositionOutputRequest],
         frames: &mut Vec<CompositionOutputFrame>,
     ) -> Result<()> {
-        self.presentation_prepared = false;
+        self.sync.apply(ShellSyncEvent::RenderOutputsStarted);
         let _composition_span =
             tracing::trace_span!(target: crate::PROFILE_TARGET, "weld_render_composition")
                 .entered();
@@ -630,7 +726,7 @@ impl AppShell {
                 .any(|request| request.output == output.configuration.id());
             if camera.is_active != active {
                 camera.is_active = active;
-                self.main_ui_check_needed = true;
+                self.sync.apply(ShellSyncEvent::MainWorldMutated);
             }
         }
         for (index, request) in requests.iter().enumerate() {
@@ -690,8 +786,9 @@ impl AppShell {
         let bindings_changed = self
             .surface_bindings
             .publish(&mut self.app, installed_images);
-        self.render_assets_pending |= bindings_changed;
-        self.main_ui_check_needed |= bindings_changed;
+        if bindings_changed {
+            self.sync.apply(ShellSyncEvent::SurfaceBindingsChanged);
+        }
         {
             let _bevy_render_span =
                 tracing::trace_span!(target: crate::PROFILE_TARGET, "bevy_render_composition")
@@ -705,9 +802,9 @@ impl AppShell {
             #[cfg(not(feature = "test-support"))]
             let replaced = false;
             if !replaced {
-                let check_main_world = std::mem::take(&mut self.main_ui_check_needed);
-                crate::retained_ui::render_with_main_check(&mut self.app, check_main_world)?;
-                self.render_settlement_pending = crate::retained_ui::needs_settlement(&self.app);
+                let check = self.sync.take_main_ui_check();
+                let settlement = crate::retained_ui::render_with_main_check(&mut self.app, check)?;
+                self.sync.apply(ShellSyncEvent::RenderCompleted(settlement));
             }
         }
         {
@@ -734,7 +831,7 @@ impl AppShell {
     }
 
     pub fn update_output_topology(&mut self, configurations: &[OutputConfiguration]) {
-        self.main_ui_check_needed = true;
+        self.sync.apply(ShellSyncEvent::MainWorldMutated);
         self.pending_input.invalidate_fast_path();
         if let Some(interval) = configurations
             .iter()
@@ -812,7 +909,9 @@ impl AppShell {
             // Retire a previously displayed allocation through the normal GPU
             // completion path once. Keeping it alongside the newest deferred
             // lease could otherwise exhaust a double-buffered hidden client.
-            self.render_assets_pending |= !retired.is_empty();
+            if !retired.is_empty() {
+                self.sync.apply(ShellSyncEvent::AssetsPending);
+            }
             if let Some(importer) = &mut self.dmabuf_importer {
                 for layer in retired {
                     importer.remove_layer(event.surface, layer);
@@ -1053,7 +1152,7 @@ impl AppShell {
                 self.pending_surfaces.push(event);
                 // Visibility is published after the main schedule. Rearm the
                 // next opportunity even when the client produces no new frame.
-                self.render_assets_pending = true;
+                self.sync.apply(ShellSyncEvent::AssetsPending);
             }
             requests.push(client_request(action));
         }
@@ -1083,12 +1182,12 @@ impl AppShell {
     }
 
     pub fn complete_capture(&mut self, request_id: u64, result: Result<(), String>) {
-        self.main_ui_check_needed = true;
+        self.sync.apply(ShellSyncEvent::MainWorldMutated);
         complete_capture(self.app.world_mut(), request_id, result);
     }
 
     pub fn take_render_settlement(&mut self) -> bool {
-        std::mem::take(&mut self.render_settlement_pending)
+        self.sync.take_settlement().needs_follow_up()
     }
 
     /// Waits until all submitted render work has completed.
@@ -1175,7 +1274,7 @@ impl HostPolicy for AppShell {
         AppShell::prepare_presentation(self)
     }
     fn take_policy_wake(&mut self) -> bool {
-        let pending = std::mem::take(&mut self.render_assets_pending);
+        let pending = matches!(self.sync.take_asset_wake(), AssetWakeState::Pending);
         pending
             | self
                 .app
@@ -4036,5 +4135,46 @@ mod tests {
             restored, baseline,
             "restored workspace frame must match baseline icon and text pixels"
         );
+    }
+
+    #[test]
+    fn shell_sync_state_tracks_presentation_checks_wakes_and_settlement() {
+        use super::{
+            AssetWakeState, MainUiCheck, SettlementStatus, ShellSyncEvent, ShellSyncState,
+            SurfaceIngressChange,
+        };
+
+        let mut sync = ShellSyncState::initial();
+        assert!(!sync.presentation_prepared());
+        assert_eq!(sync.take_main_ui_check(), MainUiCheck::Run);
+        assert_eq!(sync.take_main_ui_check(), MainUiCheck::Skip);
+
+        sync.apply(ShellSyncEvent::PresentationPrepared(
+            SurfaceIngressChange::Unchanged,
+        ));
+        assert!(sync.presentation_prepared());
+        assert_eq!(sync.take_main_ui_check(), MainUiCheck::Skip);
+
+        sync.apply(ShellSyncEvent::PresentationPrepared(
+            SurfaceIngressChange::Changed,
+        ));
+        assert_eq!(sync.take_main_ui_check(), MainUiCheck::Run);
+
+        sync.apply(ShellSyncEvent::SurfaceBindingsChanged);
+        assert_eq!(sync.take_asset_wake(), AssetWakeState::Pending);
+        assert_eq!(sync.take_asset_wake(), AssetWakeState::Idle);
+        assert_eq!(sync.take_main_ui_check(), MainUiCheck::Run);
+
+        sync.apply(ShellSyncEvent::AssetsPending);
+        sync.apply(ShellSyncEvent::AdvanceMainStarted);
+        assert!(!sync.presentation_prepared());
+        assert_eq!(sync.take_asset_wake(), AssetWakeState::Idle);
+        assert_eq!(sync.take_main_ui_check(), MainUiCheck::Run);
+
+        sync.apply(ShellSyncEvent::RenderCompleted(
+            SettlementStatus::NeedsFollowUp,
+        ));
+        assert!(sync.take_settlement().needs_follow_up());
+        assert!(!sync.take_settlement().needs_follow_up());
     }
 }
