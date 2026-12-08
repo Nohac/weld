@@ -12,8 +12,9 @@ fn manager(directory: &std::path::Path) -> Manager {
     )
     .expect("manager")
 }
-fn stream() -> Playback {
+fn stream(token: StreamToken) -> Playback {
     Playback {
+        token,
         identity: "host".into(),
         window: 7,
         instance: [1; 16],
@@ -33,37 +34,94 @@ fn recovery_expires_at_ten_seconds_and_back_cancels_it() {
     let mut manager = manager(dir.path());
     let now = Instant::now();
     let deadline = now + Duration::from_secs(10);
-    manager.recovery = Some(Recovery {
-        stream: stream(),
+    let first = StreamToken(1);
+    manager.stream = StreamLifecycle::Recovering {
+        stream: stream(first),
         until: deadline,
-    });
-    manager.view.selected = Some(("host".into(), 7));
-    manager.view.reconnecting_stream = true;
+    };
+    manager.view.stream = StreamPhase::Reconnecting {
+        identity: "host".into(),
+        window: 7,
+        message: "Reconnecting".into(),
+    };
     manager.recover_stream(deadline - Duration::from_millis(1));
     assert!(manager.view.return_to_apps.is_none());
     manager.recover_stream(deadline);
     assert_eq!(manager.view.return_to_apps, Some(("host".into(), 7)));
-    assert!(manager.view.selected.is_none());
-    assert!(manager.recovery.is_none());
+    assert_eq!(manager.view.stream, StreamPhase::Idle);
+    assert!(matches!(manager.stream, StreamLifecycle::Idle));
 
     manager.view.return_to_apps = None;
-    manager.recovery = Some(Recovery {
-        stream: stream(),
+    let second = StreamToken(2);
+    manager.stream = StreamLifecycle::Recovering {
+        stream: stream(second),
         until: deadline,
-    });
+    };
     manager
-        .command(Command::Release {
-            identity: "host".into(),
-            window: 7,
-        })
+        .command(Command::Release { token: second })
         .expect("back");
     manager.recover_stream(deadline);
     assert!(manager.view.return_to_apps.is_none());
-    assert!(manager.recovery.is_none());
+    assert!(matches!(manager.stream, StreamLifecycle::Idle));
+}
+#[test]
+fn stale_release_token_does_not_stop_a_newer_stream() {
+    let dir = tempfile::tempdir().expect("directory");
+    let mut manager = manager(dir.path());
+    let old_token = StreamToken(1);
+    let current_token = StreamToken(2);
+
+    manager.stream = StreamLifecycle::Streaming(stream(current_token));
+    manager.view.stream = StreamPhase::Streaming {
+        identity: "host".into(),
+        window: 7,
+    };
+
+    manager
+        .command(Command::Release { token: old_token })
+        .expect("ignore stale release");
+    assert_eq!(manager.stream.token(), Some(current_token));
+    assert_eq!(
+        manager.view.stream,
+        StreamPhase::Streaming {
+            identity: "host".into(),
+            window: 7,
+        }
+    );
+
+    manager
+        .command(Command::Release {
+            token: current_token,
+        })
+        .expect("release active stream");
+    assert!(matches!(manager.stream, StreamLifecycle::Idle));
+    assert_eq!(manager.view.stream, StreamPhase::Idle);
+
+    // Failed streams are also cleared only by their matching token.
+    let failed_token = StreamToken(3);
+    manager.stream = StreamLifecycle::Failed {
+        token: failed_token,
+    };
+    manager.view.stream = StreamPhase::Error {
+        message: "closed".into(),
+    };
+    manager
+        .command(Command::Release {
+            token: current_token,
+        })
+        .expect("ignore stale failed release");
+    assert_eq!(manager.stream.token(), Some(failed_token));
+    manager
+        .command(Command::Release {
+            token: failed_token,
+        })
+        .expect("clear failed stream");
+    assert!(matches!(manager.stream, StreamLifecycle::Idle));
+    assert_eq!(manager.view.stream, StreamPhase::Idle);
 }
 #[test]
 fn recovery_requires_the_same_host_lifetime_and_application_incarnation() {
-    let stream = stream();
+    let stream = stream(StreamToken(1));
     let mut application = stream.application.clone();
     application.title = "Renamed document".into();
     assert!(stream.can_resume([1; 16], &[application.clone()]));

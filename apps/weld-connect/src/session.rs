@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -44,6 +44,27 @@ impl PeerSnapshot {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct StreamToken(u64);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StreamPhase {
+    #[default]
+    Idle,
+    Streaming {
+        identity: String,
+        window: u64,
+    },
+    Reconnecting {
+        identity: String,
+        window: u64,
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub hosts: Vec<Host>,
@@ -51,16 +72,20 @@ pub struct Snapshot {
     pub status: String,
     pub verification: Option<(String, String)>,
     pub pairing: bool,
-    pub selected: Option<(String, u64)>,
-    pub stream_error: Option<String>,
-    pub reconnecting_stream: bool,
+    pub stream: StreamPhase,
     pub return_to_apps: Option<(String, u64)>,
     pub navigation_revision: u64,
 }
 pub enum Command {
     Connection(ConnectionRequest),
-    Hoist { identity: String, window: u64 },
-    Release { identity: String, window: u64 },
+    Hoist {
+        identity: String,
+        window: u64,
+        token: StreamToken,
+    },
+    Release {
+        token: StreamToken,
+    },
 }
 pub enum ConnectionRequest {
     Pair {
@@ -80,6 +105,7 @@ pub struct Session {
     pub media: Arc<media::Shared>,
     input: SyncSender<media::Input>,
     commands: SyncSender<Command>,
+    next_stream: AtomicU64,
     stopped: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -101,8 +127,9 @@ impl Session {
                 {
                     view.status = format!("Client stopped: {error:#}");
                     view.peers.clear();
-                    view.selected = None;
-                    view.stream_error = Some(view.status.clone());
+                    view.stream = StreamPhase::Error {
+                        message: view.status.clone(),
+                    };
                     view.pairing = false;
                 }
             })?;
@@ -111,6 +138,7 @@ impl Session {
             media,
             input,
             commands,
+            next_stream: AtomicU64::new(1),
             stopped,
             worker: Some(worker),
         })
@@ -122,9 +150,18 @@ impl Session {
         self.wake();
         Ok(())
     }
+    pub fn hoist(&self, identity: String, window: u64) -> Result<StreamToken> {
+        let token = StreamToken(self.next_stream.fetch_add(1, Ordering::Relaxed));
+        self.send(Command::Hoist {
+            identity,
+            window,
+            token,
+        })?;
+        Ok(token)
+    }
     pub fn input(&self, input: media::Input) {
         if self.input.try_send(input).is_err() {
-            self.media.reset.store(true, Ordering::Release);
+            self.media.request_input_reset();
         }
         self.wake();
     }
@@ -157,6 +194,7 @@ struct Pairing {
 }
 #[derive(Clone)]
 struct Playback {
+    token: StreamToken,
     identity: String,
     window: u64,
     instance: [u8; 16],
@@ -173,9 +211,41 @@ impl Playback {
             })
     }
 }
-struct Recovery {
-    stream: Playback,
-    until: Instant,
+
+enum StreamLifecycle {
+    Idle,
+    Streaming(Playback),
+    Recovering { stream: Playback, until: Instant },
+    Failed { token: StreamToken },
+}
+
+impl StreamLifecycle {
+    fn token(&self) -> Option<StreamToken> {
+        match self {
+            Self::Idle => None,
+            Self::Streaming(stream) | Self::Recovering { stream, .. } => Some(stream.token),
+            Self::Failed { token } => Some(*token),
+        }
+    }
+
+    fn active(&self) -> Option<&Playback> {
+        match self {
+            Self::Streaming(stream) => Some(stream),
+            Self::Idle | Self::Recovering { .. } | Self::Failed { .. } => None,
+        }
+    }
+
+    fn recovery_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Recovering { until, .. } => Some(*until),
+            Self::Idle | Self::Streaming(_) | Self::Failed { .. } => None,
+        }
+    }
+}
+
+enum StreamInterruption {
+    Fatal(String),
+    Recoverable(String),
 }
 
 /// One discovery endpoint per network profile, shared by the saved hosts.
@@ -203,8 +273,7 @@ impl Endpoints {
     }
 }
 struct Manager {
-    playback: Option<Playback>,
-    recovery: Option<Recovery>,
+    stream: StreamLifecycle,
     pairing: Option<Pairing>,
     peers: BTreeMap<String, Peer>,
     endpoints: Endpoints,
@@ -217,8 +286,7 @@ impl Manager {
     fn new(directory: PathBuf, media: Arc<media::Shared>, notifier: IrohNotifier) -> Result<Self> {
         let store = Store::open(&directory)?;
         let mut manager = Self {
-            playback: None,
-            recovery: None,
+            stream: StreamLifecycle::Idle,
             pairing: None,
             peers: BTreeMap::new(),
             endpoints: Endpoints {
@@ -257,20 +325,18 @@ impl Manager {
         Ok(())
     }
     fn stop_stream(&mut self) {
-        self.recovery = None;
-        self.view.reconnecting_stream = false;
-        if let Some(playback) = self.playback.take() {
-            if let Some(peer) = self.peers.get_mut(&playback.identity) {
-                if let Some(device) = peer.connection.connected() {
-                    let _ = device.control.release();
-                }
-                if let Some(receiver) = &mut peer.receiver {
-                    receiver.select(None);
-                }
+        let previous = std::mem::replace(&mut self.stream, StreamLifecycle::Idle);
+        if let StreamLifecycle::Streaming(playback) = previous
+            && let Some(peer) = self.peers.get_mut(&playback.identity)
+        {
+            if let Some(device) = peer.connection.connected() {
+                let _ = device.control.release();
             }
-            drop(playback);
+            if let Some(receiver) = &mut peer.receiver {
+                receiver.select(None);
+            }
         }
-        self.view.selected = None;
+        self.view.stream = StreamPhase::Idle;
     }
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
@@ -303,12 +369,19 @@ impl Manager {
                     .connection
                     .retry(Instant::now());
             }
-            Command::Hoist { identity, window } => {
-                if self.view.selected.as_ref() == Some(&(identity.clone(), window)) {
+            Command::Hoist {
+                identity,
+                window,
+                token,
+            } => {
+                if let StreamLifecycle::Streaming(playback) = &mut self.stream
+                    && playback.identity == identity
+                    && playback.window == window
+                {
+                    playback.token = token;
                     return Ok(());
                 }
                 self.stop_stream();
-                self.view.stream_error = None;
                 self.view.return_to_apps = None;
                 let result: Result<()> = (|| {
                     let peer = self
@@ -334,8 +407,12 @@ impl Manager {
                     if let Some(receiver) = &mut peer.receiver {
                         receiver.select(Some(application.clone()));
                     }
-                    self.view.selected = Some((identity.clone(), window));
-                    self.playback = Some(Playback {
+                    self.view.stream = StreamPhase::Streaming {
+                        identity: identity.clone(),
+                        window,
+                    };
+                    self.stream = StreamLifecycle::Streaming(Playback {
+                        token,
                         identity,
                         window,
                         instance: device.instance,
@@ -344,19 +421,16 @@ impl Manager {
                     Ok(())
                 })();
                 if let Err(error) = &result {
-                    self.view.stream_error = Some(format!("{error:#}"));
+                    self.stream = StreamLifecycle::Failed { token };
+                    self.view.stream = StreamPhase::Error {
+                        message: format!("{error:#}"),
+                    };
                 }
                 result?;
             }
-            Command::Release { identity, window } => {
-                if self
-                    .playback
-                    .as_ref()
-                    .or_else(|| self.recovery.as_ref().map(|recovery| &recovery.stream))
-                    .is_some_and(|stream| stream.identity == identity && stream.window == window)
-                {
+            Command::Release { token } => {
+                if self.stream.token() == Some(token) {
                     self.stop_stream();
-                    self.view.stream_error = None;
                 }
             }
         }
@@ -415,13 +489,13 @@ impl Manager {
                 },
             );
             let selected = self
-                .playback
-                .as_ref()
+                .stream
+                .active()
                 .is_some_and(|stream| stream.identity == *identity);
             let applications = if let Some(device) = peer.connection.connected() {
                 if let Some(error) = device.control.take_error() {
                     if selected {
-                        interrupted = Some((error, false));
+                        interrupted = Some(StreamInterruption::Fatal(error));
                     } else {
                         self.view.status = error;
                     }
@@ -430,8 +504,9 @@ impl Manager {
             } else {
                 peer.receiver = None;
                 if selected {
-                    interrupted =
-                        Some(("Stream interrupted. Reconnecting to the host…".into(), true));
+                    interrupted = Some(StreamInterruption::Recoverable(
+                        "Stream interrupted. Reconnecting to the host…".into(),
+                    ));
                 }
                 Vec::new()
             };
@@ -441,12 +516,13 @@ impl Manager {
                     peer.connection
                         .failed(now, format!("Playback ended: {error:#}"));
                     if selected {
-                        interrupted = Some(("Playback interrupted. Reconnecting…".into(), true));
+                        interrupted = Some(StreamInterruption::Recoverable(
+                            "Playback interrupted. Reconnecting…".into(),
+                        ));
                     }
-                } else if selected && receiver.requested.is_none() {
-                    interrupted = Some((
+                } else if selected && !receiver.has_stream() {
+                    interrupted = Some(StreamInterruption::Fatal(
                         "This application was closed or returned to the host.".into(),
-                        false,
                     ));
                 }
             }
@@ -459,36 +535,45 @@ impl Manager {
                 },
             );
         }
-        if let Some((error, retry)) = interrupted {
-            let stream = self.playback.clone();
+        if let Some(interruption) = interrupted
+            && let Some(stream) = self.stream.active().cloned()
+        {
             self.stop_stream();
-            self.view.stream_error = Some(error);
-            if let Some(stream) = stream.filter(|_| retry) {
-                self.view.selected = Some((stream.identity.clone(), stream.window));
-                self.view.reconnecting_stream = true;
-                self.recovery = Some(Recovery {
-                    stream,
-                    until: now + Duration::from_secs(10),
-                });
+            match interruption {
+                StreamInterruption::Fatal(message) => {
+                    self.stream = StreamLifecycle::Failed {
+                        token: stream.token,
+                    };
+                    self.view.stream = StreamPhase::Error { message };
+                }
+                StreamInterruption::Recoverable(message) => {
+                    self.view.stream = StreamPhase::Reconnecting {
+                        identity: stream.identity.clone(),
+                        window: stream.window,
+                        message,
+                    };
+                    self.stream = StreamLifecycle::Recovering {
+                        stream,
+                        until: now + Duration::from_secs(10),
+                    };
+                }
             }
         }
         self.recover_stream(now);
     }
     fn recover_stream(&mut self, now: Instant) {
-        let Some(recovery) = &self.recovery else {
+        let StreamLifecycle::Recovering { stream, until } = &self.stream else {
             return;
         };
-        if now >= recovery.until {
-            let target = (recovery.stream.identity.clone(), recovery.stream.window);
+        if now >= *until {
+            let target = (stream.identity.clone(), stream.window);
             self.stop_stream();
             self.view.return_to_apps = Some(target);
             self.view.navigation_revision = self.view.navigation_revision.wrapping_add(1);
-            self.view.stream_error = None;
             self.view.status =
                 "Stream recovery timed out. Choose an app when the host is ready.".into();
             return;
         }
-        let stream = &recovery.stream;
         let ready = self
             .peers
             .get(&stream.identity)
@@ -499,12 +584,16 @@ impl Manager {
         if ready {
             let identity = stream.identity.clone();
             let window = stream.window;
-            self.view.selected = None;
+            let token = stream.token;
             if let Err(error) = self.command(Command::Hoist {
                 identity: identity.clone(),
                 window,
+                token,
             }) {
-                self.view.stream_error = Some(format!("Could not resume: {error:#}"));
+                self.stream = StreamLifecycle::Failed { token };
+                self.view.stream = StreamPhase::Error {
+                    message: format!("Could not resume: {error:#}"),
+                };
                 self.view.return_to_apps = Some((identity, window));
                 self.view.navigation_revision = self.view.navigation_revision.wrapping_add(1);
             }
@@ -534,7 +623,7 @@ fn run(
                 manager.view.status = format!("{error:#}");
             }
         }
-        if media.reset.load(Ordering::Acquire) {
+        if media.input_reset_pending() {
             for _ in input.try_iter() {}
         }
         manager.poll(Instant::now());
@@ -546,12 +635,12 @@ fn run(
         }
         drop(current);
         if let Some(receiver) = manager
-            .playback
-            .as_ref()
+            .stream
+            .active()
             .and_then(|stream| manager.peers.get_mut(&stream.identity))
             .and_then(|peer| peer.receiver.as_mut())
         {
-            if media.reset.load(Ordering::Acquire) {
+            if media.input_reset_pending() {
                 for _ in input.try_iter() {}
             }
             for event in input.try_iter() {
@@ -564,7 +653,7 @@ fn run(
             .peers
             .values()
             .filter_map(|peer| peer.connection.deadline())
-            .chain(manager.recovery.as_ref().map(|recovery| recovery.until))
+            .chain(manager.stream.recovery_deadline())
             .chain(
                 manager
                     .peers
@@ -572,7 +661,7 @@ fn run(
                     .filter_map(|peer| peer.receiver.as_ref().and_then(media::Receiver::deadline)),
             )
             .min();
-        let idle = if manager.playback.is_some() || manager.pairing.is_some() {
+        let idle = if manager.stream.active().is_some() || manager.pairing.is_some() {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(1)

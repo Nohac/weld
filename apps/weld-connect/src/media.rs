@@ -1,11 +1,12 @@
-//! Stream admission and frame publication on the session worker.
+//! Stream admission, presenter lifecycle, and frame publication on the session worker.
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::RefCell,
+    collections::HashSet,
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -17,11 +18,14 @@ use weld_client::{
     PresentationRate, RuntimeInputEvent, RuntimeInputEventKind, SurfaceBufferChange,
     SurfaceContentView, SurfaceInputGeometry, TouchEvent, WindowPreference,
 };
-use weld_hoist_encoded::DecodedFramePublisher;
-use weld_hoist_encoded::destination_registration_with_backend;
+use weld_hoist_encoded::{DecodedFramePublisher, destination_registration_with_backend};
 use weld_hoist_iroh::IrohDestinationPeer;
 use weld_hoist_protocol::device::ApplicationInfo;
 use weld_video_gles as video;
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;
 
 pub struct Frame {
     pub ready_at: Instant,
@@ -30,14 +34,131 @@ pub struct Frame {
     pub input: SurfaceInputGeometry,
     pub epoch: u64,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct PresenterId(u64);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WindowFocus {
+    #[default]
+    Focused,
+    Unfocused,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InputReset {
+    #[default]
+    Clean,
+    Pending,
+}
+
+#[derive(Default)]
+enum PresenterState {
+    #[default]
+    Detached,
+    Paused {
+        owner: PresenterId,
+        redraw: Arc<dyn Fn() + Send + Sync>,
+    },
+    Active {
+        owner: PresenterId,
+        redraw: Arc<dyn Fn() + Send + Sync>,
+    },
+}
+
+enum PresenterEvent {
+    Activate {
+        owner: PresenterId,
+        redraw: Arc<dyn Fn() + Send + Sync>,
+    },
+    Pause {
+        owner: PresenterId,
+    },
+    Detach {
+        owner: PresenterId,
+    },
+    SetFocus(WindowFocus),
+    RequestInputReset,
+}
+
+#[derive(Default)]
+struct PresenterGate {
+    state: PresenterState,
+    focus: WindowFocus,
+    input_reset: InputReset,
+}
+
+impl PresenterGate {
+    fn apply(&mut self, event: PresenterEvent) {
+        match event {
+            PresenterEvent::Activate { owner, redraw } => {
+                self.state = PresenterState::Active { owner, redraw };
+            }
+            PresenterEvent::Pause { owner } => {
+                let current = std::mem::replace(&mut self.state, PresenterState::Detached);
+                self.state = match current {
+                    PresenterState::Active {
+                        owner: active_owner,
+                        redraw,
+                    } if active_owner == owner => {
+                        self.input_reset = InputReset::Pending;
+                        PresenterState::Paused {
+                            owner: active_owner,
+                            redraw,
+                        }
+                    }
+                    other => other,
+                };
+            }
+            PresenterEvent::Detach { owner } => {
+                let is_owner = match &self.state {
+                    PresenterState::Active { owner: current, .. }
+                    | PresenterState::Paused { owner: current, .. } => *current == owner,
+                    PresenterState::Detached => false,
+                };
+                if is_owner {
+                    self.state = PresenterState::Detached;
+                    self.input_reset = InputReset::Pending;
+                }
+            }
+            PresenterEvent::SetFocus(focus) => {
+                if self.focus != focus {
+                    self.focus = focus;
+                    self.input_reset = InputReset::Pending;
+                }
+            }
+            PresenterEvent::RequestInputReset => {
+                self.input_reset = InputReset::Pending;
+            }
+        }
+    }
+
+    fn is_presenting(&self) -> bool {
+        matches!(self.state, PresenterState::Active { .. }) && self.focus == WindowFocus::Focused
+    }
+
+    fn redraw_callback(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        match &self.state {
+            PresenterState::Active { redraw, .. } | PresenterState::Paused { redraw, .. } => {
+                Some(redraw.clone())
+            }
+            PresenterState::Detached => None,
+        }
+    }
+
+    fn take_input_reset(&mut self) -> InputReset {
+        std::mem::replace(&mut self.input_reset, InputReset::Clean)
+    }
+}
+
 pub struct Shared {
     pub frames: Mutex<PresentationMailbox<Frame>>,
     pub epoch: AtomicU64,
-    pub active: AtomicBool,
-    pub reset: AtomicBool,
     pub preference: Mutex<Option<WindowPreference>>,
-    redraw: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    next_presenter: AtomicU64,
+    presenter: Mutex<PresenterGate>,
 }
+
 impl Default for Shared {
     fn default() -> Self {
         Self {
@@ -45,39 +166,91 @@ impl Default for Shared {
                 PresentationRate::HZ_60.interval(),
             )),
             epoch: AtomicU64::new(0),
-            active: AtomicBool::new(false),
-            reset: AtomicBool::new(false),
             preference: Mutex::new(None),
-            redraw: Mutex::new(None),
+            next_presenter: AtomicU64::new(1),
+            presenter: Mutex::new(PresenterGate::default()),
         }
     }
 }
+
 impl Shared {
-    pub fn attach(&self, redraw: Arc<dyn Fn() + Send + Sync>) {
-        if let Ok(mut slot) = self.redraw.lock() {
-            *slot = Some(redraw);
+    pub fn allocate_presenter(&self) -> PresenterId {
+        PresenterId(self.next_presenter.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn activate_presenter(&self, owner: PresenterId, redraw: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut gate) = self.presenter.lock() {
+            gate.apply(PresenterEvent::Activate { owner, redraw });
         }
     }
+
+    pub fn pause_presenter(&self, owner: PresenterId) {
+        if let Ok(mut gate) = self.presenter.lock() {
+            gate.apply(PresenterEvent::Pause { owner });
+        }
+    }
+
+    pub fn detach_presenter(&self, owner: PresenterId) {
+        if let Ok(mut gate) = self.presenter.lock() {
+            gate.apply(PresenterEvent::Detach { owner });
+        }
+    }
+
+    pub fn set_window_focus(&self, focus: WindowFocus) {
+        if let Ok(mut gate) = self.presenter.lock() {
+            gate.apply(PresenterEvent::SetFocus(focus));
+        }
+    }
+
+    pub fn request_input_reset(&self) {
+        if let Ok(mut gate) = self.presenter.lock() {
+            gate.apply(PresenterEvent::RequestInputReset);
+        }
+    }
+
+    pub fn input_reset_pending(&self) -> bool {
+        self.presenter
+            .lock()
+            .is_ok_and(|gate| gate.input_reset == InputReset::Pending)
+    }
+
+    fn take_input_reset(&self) -> InputReset {
+        self.presenter
+            .lock()
+            .map_or(InputReset::Clean, |mut gate| gate.take_input_reset())
+    }
+
+    fn is_presenting(&self) -> bool {
+        self.presenter.lock().is_ok_and(|gate| gate.is_presenting())
+    }
+
     pub fn redraw(&self) {
-        let redraw = self.redraw.lock().ok().and_then(|slot| slot.clone());
+        let redraw = self
+            .presenter
+            .lock()
+            .ok()
+            .and_then(|gate| gate.redraw_callback());
         if let Some(redraw) = redraw {
             redraw();
         }
     }
+
     pub fn clear(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let retired = self.frames.lock().ok().map(|mut frames| frames.drain());
         drop(retired);
-        self.reset.store(true, Ordering::Release);
+        self.request_input_reset();
         self.redraw();
     }
 }
+
 pub struct Input {
     pub epoch: u64,
     pub route: Option<ClientPointerRoute>,
     pub event: TouchEvent,
     pub time: u32,
 }
+
 struct Publisher;
 impl DecodedFramePublisher for Publisher {
     type Buffer = video::Image;
@@ -99,16 +272,82 @@ impl DecodedFramePublisher for Publisher {
         )?)
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cadence {
+    Paused,
+    Running,
+}
+
+impl Cadence {
+    const fn from_presenting(presenting: bool) -> Self {
+        if presenting {
+            Self::Running
+        } else {
+            Self::Paused
+        }
+    }
+
+    const fn presentation_rate(self) -> Option<PresentationRate> {
+        match self {
+            Self::Paused => None,
+            Self::Running => Some(PresentationRate::HZ_60),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum StreamBinding {
+    #[default]
+    Idle,
+    WaitingForSurface {
+        application: ApplicationInfo,
+    },
+    Bound {
+        application: ApplicationInfo,
+        surface: ClientSurfaceId,
+        cadence: Cadence,
+        configured: Option<WindowPreference>,
+    },
+}
+
+impl StreamBinding {
+    fn matches_surface(application: &ApplicationInfo, surface: ClientSurfaceId) -> bool {
+        application.surface.client().local() == surface.client().local()
+            && application.surface.local() == surface.local()
+    }
+
+    fn has_stream(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn bound_surface(&self) -> Option<ClientSurfaceId> {
+        match self {
+            Self::Bound { surface, .. } => Some(*surface),
+            Self::Idle | Self::WaitingForSurface { .. } => None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(
+            self,
+            Self::Bound {
+                cadence: Cadence::Running,
+                ..
+            }
+        )
+    }
+}
+
 pub struct Receiver {
     runtime: ClientRuntime,
     shared: Arc<Shared>,
-    pub requested: Option<ApplicationInfo>,
-    selected: Option<ClientSurfaceId>,
-    configured: Option<WindowPreference>,
+    known_toplevels: HashSet<ClientSurfaceId>,
+    binding: StreamBinding,
     initial: InitialPresentation<Frame>,
     events: ClientPresentationInbox,
-    active: bool,
 }
+
 impl Receiver {
     pub fn new(peer: IrohDestinationPeer, shared: Arc<Shared>) -> Result<Self> {
         let backend = video::backend(peer.codec())?;
@@ -125,22 +364,50 @@ impl Receiver {
         Ok(Self {
             runtime,
             shared,
-            requested: None,
-            selected: None,
-            configured: None,
+            known_toplevels: HashSet::new(),
+            binding: StreamBinding::Idle,
             initial: InitialPresentation::default(),
             events: ClientPresentationInbox::default(),
-            active: false,
         })
     }
+
+    pub fn has_stream(&self) -> bool {
+        self.binding.has_stream()
+    }
+
     pub fn select(&mut self, application: Option<ApplicationInfo>) {
+        if let StreamBinding::Bound {
+            surface,
+            cadence: Cadence::Running,
+            ..
+        } = &self.binding
+        {
+            let _ = self.rate(*surface, Cadence::Paused);
+        }
         self.reset_input();
         self.shared.clear();
-        self.requested = application;
-        self.selected = None;
-        self.configured = None;
         self.initial = InitialPresentation::default();
+        self.binding = match application {
+            None => StreamBinding::Idle,
+            Some(application) => {
+                if let Some(&surface) = self
+                    .known_toplevels
+                    .iter()
+                    .find(|&&surface| StreamBinding::matches_surface(&application, surface))
+                {
+                    StreamBinding::Bound {
+                        application,
+                        surface,
+                        cadence: Cadence::Paused,
+                        configured: None,
+                    }
+                } else {
+                    StreamBinding::WaitingForSurface { application }
+                }
+            }
+        };
     }
+
     fn reset_input(&mut self) {
         self.runtime
             .dispatch_unconsumed_input(RuntimeInputEvent::new(
@@ -149,12 +416,13 @@ impl Receiver {
             ));
         self.runtime.apply_request(ClientRequest::ClearFocus);
     }
+
     pub fn input(&mut self, input: Input) {
-        if !self.active || input.epoch != self.shared.epoch.load(Ordering::Acquire) {
+        if !self.binding.is_running() || input.epoch != self.shared.epoch.load(Ordering::Acquire) {
             return;
         }
         if let Some(route) = input.route {
-            if self.selected != Some(route.surface) {
+            if self.binding.bound_surface() != Some(route.surface) {
                 return;
             }
             if matches!(input.event, TouchEvent::Down { .. }) {
@@ -168,6 +436,7 @@ impl Receiver {
         self.runtime
             .dispatch_touch(input.route, input.event, input.time);
     }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.runtime
             .next_deadline()
@@ -175,26 +444,8 @@ impl Receiver {
             .chain(self.initial.deadline())
             .min()
     }
+
     pub fn poll(&mut self) -> Result<()> {
-        if self.requested.is_some() && self.shared.reset.swap(false, Ordering::AcqRel) {
-            self.reset_input();
-        }
-        let active = self.requested.is_some() && self.shared.active.load(Ordering::Acquire);
-        if self.active != active {
-            self.active = active;
-            self.reset_input();
-            if let Some(surface) = self.selected {
-                self.rate(surface, active)?;
-            }
-        }
-        let preference = *self
-            .shared
-            .preference
-            .lock()
-            .map_err(|_| anyhow::anyhow!("viewport poisoned"))?;
-        if let (Some(surface), Some(preference)) = (self.selected, preference) {
-            self.configure(surface, preference)?;
-        }
         let mut invalid_events = Vec::new();
         let mut invalid_effects = Vec::new();
         self.runtime
@@ -206,28 +457,40 @@ impl Receiver {
             invalid_events.is_empty() && invalid_effects.is_empty(),
             "invalid receiver effects"
         );
+
         while let Some(event) = self.events.pop_front() {
             let surface = event.surface;
             match event.kind {
                 ClientSurfaceEventKind::Role(ClientSurfaceRole::Toplevel(_)) => {
-                    if self.selected.is_none()
-                        && self.requested.as_ref().is_some_and(|app| {
-                            app.surface.client().local() == surface.client().local()
-                                && app.surface.local() == surface.local()
-                        })
-                    {
-                        self.selected = Some(surface);
-                        if let Some(preference) = preference {
-                            self.configure(surface, preference)?;
+                    self.known_toplevels.insert(surface);
+                    let newly_bound = match &self.binding {
+                        StreamBinding::WaitingForSurface { application }
+                            if StreamBinding::matches_surface(application, surface) =>
+                        {
+                            Some(application.clone())
                         }
+                        _ => None,
+                    };
+                    if let Some(application) = newly_bound {
+                        self.binding = StreamBinding::Bound {
+                            application,
+                            surface,
+                            cadence: Cadence::Paused,
+                            configured: None,
+                        };
+                    } else if self.binding.bound_surface() != Some(surface) {
+                        self.rate(surface, Cadence::Paused)?;
                     }
-                    self.rate(surface, self.selected == Some(surface) && active)?;
                 }
-                ClientSurfaceEventKind::Commit(commit) if self.selected == Some(surface) => {
+                ClientSurfaceEventKind::Commit(commit)
+                    if self.binding.bound_surface() == Some(surface) =>
+                {
                     let commit = commit.into_state();
                     let Some(root) = commit.root.filter(|_| commit.mapped) else {
                         self.shared.clear();
-                        self.configured = None;
+                        if let StreamBinding::Bound { configured, .. } = &mut self.binding {
+                            *configured = None;
+                        }
                         self.initial = InitialPresentation::default();
                         self.reset_input();
                         continue;
@@ -284,21 +547,75 @@ impl Receiver {
                         }
                     }
                 }
-                ClientSurfaceEventKind::Destroyed if self.selected == Some(surface) => {
-                    self.select(None)
+                ClientSurfaceEventKind::Destroyed => {
+                    self.known_toplevels.remove(&surface);
+                    if self.binding.bound_surface() == Some(surface) {
+                        self.select(None);
+                    }
                 }
                 _ => {}
             }
         }
+
+        if self.binding.has_stream() && self.shared.take_input_reset() == InputReset::Pending {
+            self.reset_input();
+        }
+        let desired_cadence =
+            Cadence::from_presenting(self.binding.has_stream() && self.shared.is_presenting());
+        let preference = *self
+            .shared
+            .preference
+            .lock()
+            .map_err(|_| anyhow::anyhow!("viewport poisoned"))?;
+
+        self.sync_bound_surface(desired_cadence, preference)?;
+
+        self.runtime.apply_pending_effects(&mut invalid_effects);
+        self.runtime
+            .apply_pending_presentations(&mut invalid_effects);
+        ensure!(invalid_effects.is_empty(), "invalid receiver effects");
+
         if let Some(frame) = self.initial.poll(Instant::now()) {
             self.publish(frame)?;
         }
         Ok(())
     }
-    fn configure(&mut self, surface: ClientSurfaceId, preference: WindowPreference) -> Result<()> {
-        if self.configured == Some(preference) {
-            return Ok(());
+
+    fn sync_bound_surface(
+        &mut self,
+        desired_cadence: Cadence,
+        preference: Option<WindowPreference>,
+    ) -> Result<()> {
+        let (surface, cadence_update, configure_update) = match &self.binding {
+            StreamBinding::Bound {
+                surface,
+                cadence,
+                configured,
+                ..
+            } => (
+                *surface,
+                (*cadence != desired_cadence).then_some(desired_cadence),
+                preference.filter(|pref| *configured != Some(*pref)),
+            ),
+            StreamBinding::Idle | StreamBinding::WaitingForSurface { .. } => return Ok(()),
+        };
+        if let Some(next_cadence) = cadence_update {
+            self.reset_input();
+            self.rate(surface, next_cadence)?;
+            if let StreamBinding::Bound { cadence, .. } = &mut self.binding {
+                *cadence = next_cadence;
+            }
         }
+        if let Some(next_preference) = configure_update {
+            self.configure(surface, next_preference)?;
+            if let StreamBinding::Bound { configured, .. } = &mut self.binding {
+                *configured = Some(next_preference);
+            }
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, surface: ClientSurfaceId, preference: WindowPreference) -> Result<()> {
         for kind in preference.requests() {
             ensure!(
                 self.runtime
@@ -310,23 +627,24 @@ impl Receiver {
             );
         }
         self.initial.configure(preference, Instant::now());
-        self.configured = Some(preference);
-        self.shared.reset.store(true, Ordering::Release);
+        self.shared.request_input_reset();
         Ok(())
     }
-    fn rate(&mut self, surface: ClientSurfaceId, active: bool) -> Result<()> {
+
+    fn rate(&mut self, surface: ClientSurfaceId, cadence: Cadence) -> Result<()> {
         ensure!(
             self.runtime
                 .apply_request(ClientRequest::Surface(ClientSurfaceRequest {
                     surface,
                     kind: ClientSurfaceRequestKind::SetPresentation {
-                        rate: active.then_some(PresentationRate::HZ_60)
+                        rate: cadence.presentation_rate()
                     }
                 })),
             "cadence rejected"
         );
         Ok(())
     }
+
     fn publish(&self, frame: Frame) -> Result<()> {
         let mut frames = self
             .shared
@@ -348,10 +666,11 @@ impl Receiver {
         Ok(())
     }
 }
+
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.reset_input();
-        if self.requested.is_some() {
+        if self.binding.has_stream() {
             self.shared.clear();
         }
     }

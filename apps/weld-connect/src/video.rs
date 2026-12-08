@@ -1,5 +1,8 @@
 //! Dioxus widget importing hardware frames on Blitz's GLES device.
-use crate::{media, session::Session};
+use crate::{
+    media::{self, PresenterId},
+    session::Session,
+};
 use anyhow::{Context, Result};
 use anyrender::{PaintRef, PaintScene, RenderContext, ResourceId};
 use blitz_dom::{Widget, node::ComputedStyles};
@@ -20,6 +23,8 @@ use weld_video_gles as gpu;
 
 pub struct Video {
     session: Arc<Session>,
+    presenter: PresenterId,
+    redraw: Arc<dyn Fn() + Send + Sync>,
     converter: Option<gpu::Converter>,
     texture: Option<wgpu::Texture>,
     resource: Option<ResourceId>,
@@ -29,10 +34,14 @@ pub struct Video {
     clock: Instant,
     timing: Timing,
 }
+
 impl Video {
-    pub fn new(session: Arc<Session>) -> Self {
+    pub fn new(session: Arc<Session>, redraw: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let presenter = session.media.allocate_presenter();
         Self {
             session,
+            presenter,
+            redraw,
             converter: None,
             texture: None,
             resource: None,
@@ -43,6 +52,7 @@ impl Video {
             timing: Timing::default(),
         }
     }
+
     fn clear(&mut self, ctx: &mut dyn RenderContext) {
         if let Some(resource) = self.resource.take() {
             ctx.unregister_resource(resource);
@@ -50,6 +60,7 @@ impl Video {
         self.texture = None;
         self.displayed = None;
     }
+
     fn advance(&mut self, ctx: &mut dyn RenderContext) -> Result<()> {
         // Route-created widgets first encounter the active renderer during paint.
         self.prepare(ctx)?;
@@ -98,36 +109,48 @@ impl Video {
         if self.timing.since.elapsed() >= Duration::from_secs(1) {
             if let Ok(frames) = self.session.media.frames.lock() {
                 let stats = frames.stats();
-                tracing::debug!(target: "weld_media_diag", elapsed_us = self.timing.since.elapsed().as_micros(),
-                    presented = self.timing.presented, queue_age_total_us = self.timing.age.as_micros(),
-                    queue_age_max_us = self.timing.max_age.as_micros(), import_total_us = self.timing.import.as_micros(),
-                    max_gap_us = self.timing.max_gap.as_micros(), submitted = stats.submitted, superseded = stats.superseded, stale = stats.stale,
-                    "native client presentation");
+                tracing::debug!(
+                    target: "weld_media_diag",
+                    elapsed_us = self.timing.since.elapsed().as_micros(),
+                    presented = self.timing.presented,
+                    queue_age_total_us = self.timing.age.as_micros(),
+                    queue_age_max_us = self.timing.max_age.as_micros(),
+                    import_total_us = self.timing.import.as_micros(),
+                    max_gap_us = self.timing.max_gap.as_micros(),
+                    submitted = stats.submitted,
+                    superseded = stats.superseded,
+                    stale = stats.stale,
+                    "native client presentation"
+                );
             }
             self.timing = Timing::default();
         }
         Ok(())
     }
+
     fn pause(&mut self) {
         self.timing = Timing::default();
-        self.session.media.active.store(false, Ordering::Release);
-        self.session.media.reset.store(true, Ordering::Release);
+        self.session.media.pause_presenter(self.presenter);
         self.displayed = None;
         self.session.wake();
     }
+
     fn prepare(&mut self, ctx: &mut dyn RenderContext) -> Result<()> {
-        if self.converter.is_some() {
-            return Ok(());
+        if self.converter.is_none() {
+            let handle = ctx
+                .renderer_specific_context()
+                .context("renderer context")?
+                .downcast::<wgpu_context::DeviceHandle>()
+                .map_err(|_| anyhow::anyhow!("WGPU renderer required"))?;
+            self.converter = Some(gpu::converter(&handle)?);
+            tracing::info!("stream presenter ready");
         }
-        let handle = ctx
-            .renderer_specific_context()
-            .context("renderer context")?
-            .downcast::<wgpu_context::DeviceHandle>()
-            .map_err(|_| anyhow::anyhow!("WGPU renderer required"))?;
-        self.converter = Some(gpu::converter(&handle)?);
-        self.session.media.active.store(true, Ordering::Release);
+        // Always ensure this presenter owns the active lease on paint so a
+        // transient pause or widget handoff cannot leave playback stuck off.
+        self.session
+            .media
+            .activate_presenter(self.presenter, self.redraw.clone());
         self.session.wake();
-        tracing::info!("stream presenter ready");
         Ok(())
     }
 }
@@ -141,6 +164,7 @@ struct Timing {
     import: Duration,
     max_gap: Duration,
 }
+
 impl Default for Timing {
     fn default() -> Self {
         Self {
@@ -154,6 +178,7 @@ impl Default for Timing {
         }
     }
 }
+
 impl Timing {
     fn record(&mut self, now: Instant, age: Duration, import: Duration) {
         self.presented += 1;
@@ -165,10 +190,12 @@ impl Timing {
         }
     }
 }
+
 impl Widget for Video {
     fn disconnected(&mut self) {
         self.pause();
     }
+
     fn can_create_surfaces(&mut self, ctx: &mut dyn RenderContext) {
         if let Err(error) = self.prepare(ctx) {
             tracing::error!(%error, "GPU importer failed");
@@ -177,11 +204,13 @@ impl Widget for Video {
             }
         }
     }
+
     fn destroy_surfaces(&mut self) {
         self.pause();
         self.converter = None;
         self.texture = None;
     }
+
     fn paint(
         &mut self,
         ctx: &mut dyn RenderContext,
@@ -206,13 +235,15 @@ impl Widget for Video {
             && *current != Some(preference)
         {
             *current = Some(preference);
-            self.session.media.reset.store(true, Ordering::Release);
+            self.session.media.request_input_reset();
             self.session.wake();
         }
         if let Err(error) = self.advance(ctx) {
-            tracing::error!(%error, "video presentation failed");
+            tracing::error!(%error, "video presentation failed; resetting importer for next frame");
             self.clear(ctx);
-            self.pause();
+            self.converter = None;
+            self.session.media.request_input_reset();
+            self.session.wake();
             return scene;
         }
         if let (Some(resource), Some((_, view, _))) = (self.resource, &self.displayed) {
@@ -249,6 +280,7 @@ impl Widget for Video {
         }
         scene
     }
+
     fn handle_event(&mut self, event: &UiEvent) {
         let Some((epoch, _, geometry)) = &self.displayed else {
             return;
@@ -292,8 +324,12 @@ impl Widget for Video {
         });
     }
 }
+
 impl Drop for Video {
     fn drop(&mut self) {
-        self.pause();
+        self.timing = Timing::default();
+        self.session.media.detach_presenter(self.presenter);
+        self.displayed = None;
+        self.session.wake();
     }
 }

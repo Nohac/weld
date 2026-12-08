@@ -1,7 +1,8 @@
 use crate::platform::{Bridge, Requests};
 use crate::{
     catalogue::{self, Grouping},
-    session::{ConnectionRequest as Command, Phase, Session, Snapshot},
+    media,
+    session::{ConnectionRequest as Command, Phase, Session, Snapshot, StreamPhase, StreamToken},
     store::Host,
 };
 use anyhow::Result;
@@ -274,11 +275,10 @@ fn Applications(id: String) -> Element {
                                 div { class: Styles::detail, "{application.app_id}" }
                             }
                             button { class: Styles::button, disabled: !application.available && !application.hoisted_here, onclick: {
-                                let mut client = client.clone();
                                 let id = id.clone();
                                 let window = application.window;
                                 move |_| {
-                                    if client.send(crate::session::Command::Hoist { identity: id.clone(), window }) { navigator.push(Route::Stream { id: id.clone(), window }); }
+                                    navigator.push(Route::Stream { id: id.clone(), window });
                                 }
                             }, "Open" }
                         }
@@ -295,15 +295,41 @@ fn Stream(id: String, window: u64) -> Element {
     let navigator = use_navigator();
     let native_window = dioxus_native::use_window();
     let initial_navigation = use_hook(|| client.snapshot.peek().navigation_revision);
+    let mut target = use_signal(|| (id.clone(), window));
+    if *target.peek() != (id.clone(), window) {
+        target.set((id.clone(), window));
+    }
+    let mut active_token = use_signal(|| Option::<StreamToken>::None);
+    use_effect({
+        let mut client = client.clone();
+        move || {
+            let (identity, window) = target();
+            if let Some(previous) = *active_token.peek() {
+                let _ = client
+                    .session
+                    .send(crate::session::Command::Release { token: previous });
+            }
+            match client.session.hoist(identity, window) {
+                Ok(token) => {
+                    client.error.set(None);
+                    active_token.set(Some(token));
+                }
+                Err(error) => {
+                    active_token.set(None);
+                    client.error.set(Some(error.to_string()));
+                }
+            }
+        }
+    });
     use_effect({
         let snapshot = client.snapshot;
-        let id = id.clone();
         move || {
+            let (identity, window) = target();
             let view = snapshot.read();
             if view.navigation_revision != initial_navigation
-                && view.return_to_apps.as_ref() == Some(&(id.clone(), window))
+                && view.return_to_apps.as_ref() == Some(&(identity.clone(), window))
             {
-                navigator.replace(Route::Applications { id: id.clone() });
+                navigator.replace(Route::Applications { id: identity });
             }
         }
     });
@@ -312,14 +338,11 @@ fn Stream(id: String, window: u64) -> Element {
         move |event, _| {
             use dioxus_native::winit::event::WindowEvent;
             if let WindowEvent::Focused(focused) = event {
-                session
-                    .media
-                    .active
-                    .store(*focused, std::sync::atomic::Ordering::Release);
-                session
-                    .media
-                    .reset
-                    .store(true, std::sync::atomic::Ordering::Release);
+                session.media.set_window_focus(if *focused {
+                    media::WindowFocus::Focused
+                } else {
+                    media::WindowFocus::Unfocused
+                });
                 session.wake();
             }
         }
@@ -327,20 +350,16 @@ fn Stream(id: String, window: u64) -> Element {
     let widget = use_hook({
         let session = client.session.clone();
         move || {
-            session
-                .media
-                .attach(Arc::new(move || native_window.request_redraw()));
-            dioxus_native::CustomWidgetAttr::new(crate::video::Video::new(session))
+            let redraw = Arc::new(move || native_window.request_redraw());
+            dioxus_native::CustomWidgetAttr::new(crate::video::Video::new(session, redraw))
         }
     });
     use_drop({
         let session = client.session.clone();
-        let id = id.clone();
         move || {
-            let _ = session.send(crate::session::Command::Release {
-                identity: id,
-                window,
-            });
+            if let Some(token) = *active_token.peek() {
+                let _ = session.send(crate::session::Command::Release { token });
+            }
         }
     });
     dioxus_native::use_back_button({
@@ -349,13 +368,18 @@ fn Stream(id: String, window: u64) -> Element {
             navigator.replace(Route::Applications { id: id.clone() });
         }
     });
+    let overlay = match &client.snapshot.read().stream {
+        StreamPhase::Reconnecting { message, .. } => Some((message.clone(), true)),
+        StreamPhase::Error { message } => Some((message.clone(), false)),
+        StreamPhase::Idle | StreamPhase::Streaming { .. } => None,
+    };
     rsx! {
         div { class: Styles::stream,
             object { class: Styles::video, "data": widget }
-            if let Some(error) = client.snapshot.read().stream_error.as_deref() {
+            if let Some((message, reconnecting)) = overlay {
                 div { class: Styles::stream_status,
-                    p { "{error}" }
-                    if client.snapshot.read().reconnecting_stream { p { class: Styles::detail, "Trying to resume. Returning to apps after 10 seconds if the connection does not recover." } }
+                    p { "{message}" }
+                    if reconnecting { p { class: Styles::detail, "Trying to resume. Returning to apps after 10 seconds if the connection does not recover." } }
                     button { class: Styles::button, onclick: {
                         let id = id.clone();
                         move |_| { navigator.replace(Route::Applications { id: id.clone() }); }
