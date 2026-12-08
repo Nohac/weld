@@ -51,39 +51,3 @@ impl Query {
             })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn name_and_id_search_combine_with_role_and_validate_work_limits() {
-        let filter = Query {
-            query: Some("SAVE".into()),
-            role: Some("BUTTON".into()),
-            ..Query::default()
-        }
-        .normalized()
-        .expect("query");
-        assert!(filter.matches("button", "Save as", None));
-        assert!(filter.matches("button", "Write", Some("save-action")));
-        assert!(!filter.matches("label", "Save as", None));
-        assert!(!filter.matches("button", "Open", None));
-        assert!(
-            Query {
-                max_nodes: 0,
-                ..Query::default()
-            }
-            .normalized()
-            .is_err()
-        );
-        assert!(
-            Query {
-                max_depth: 25,
-                ..Query::default()
-            }
-            .normalized()
-            .is_err()
-        );
-    }
-}

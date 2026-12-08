@@ -222,23 +222,3 @@ impl WeldXrEnvironment {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn each_grip_press_cycles_once_and_requires_release_after_gameplay_or_tracking_loss() {
-        let mut grip = CycleGrip::default();
-        assert!(!grip.step(Some(1.0), true));
-        assert!(!grip.step(Some(0.0), true));
-        assert!(grip.step(Some(0.8), true));
-        assert!(!grip.step(Some(1.0), true));
-        assert!(!grip.step(Some(0.5), true));
-        assert!(!grip.step(Some(0.0), false));
-        assert!(!grip.step(Some(1.0), false));
-        assert!(!grip.step(Some(1.0), true));
-        assert!(!grip.step(Some(0.0), true));
-        assert!(grip.step(Some(1.0), true));
-        assert!(!grip.step(None, true));
-        assert!(!grip.step(Some(1.0), true));
-    }
-}

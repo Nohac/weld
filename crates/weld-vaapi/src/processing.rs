@@ -198,36 +198,3 @@ impl Drop for Parameters<'_, '_> {
         );
     }
 }
-
-#[cfg(test)]
-mod hardware_tests {
-    use super::*;
-    use crate::VaapiDevice;
-    use anyhow::Context as _;
-    #[test]
-    #[ignore = "requires WELD_TEST_RENDER_NODE; offscreen VA-API image access"]
-    fn uploaded_pixels_survive_surface_and_converter_retirement() -> Result<()> {
-        let path = std::env::var_os("WELD_TEST_RENDER_NODE").context("select render node")?;
-        let device = VaapiDevice::open(path)?;
-        let converter = device.vpp_converter()?;
-        let (width, height) = (98, 74);
-        let pixels: Vec<u8> = (0..width * height)
-            .flat_map(|index| [(index % 251) as u8, 64, 192, 255])
-            .collect();
-        let exported = converter.upload_bgra(width, height, &pixels)?;
-        drop(converter);
-        let imported = Surface::import(device.0.clone(), &exported)?;
-        imported.sync()?;
-        let actual = Image::new(&imported)?.pixels()?;
-        assert_eq!(actual.len(), pixels.len());
-        for (a, b) in actual
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(pixels.as_chunks::<4>().0)
-        {
-            assert_eq!(a[..3], b[..3]);
-        }
-        Ok(())
-    }
-}

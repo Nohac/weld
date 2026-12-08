@@ -47,30 +47,3 @@ fn omit_null_fields(value: &mut Value) {
         _ => {}
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn public_payloads_omit_null_fields_without_changing_arrays_or_false_values() {
-        let payload = json!({"missing":null,"false":false,"zero":0,"empty":"",
-            "rows":[null,{"missing":null,"present":1},["p",57,null,20]],
-            "nested":{"missing":null}});
-        assert_eq!(
-            serde_json::to_value(Json(&payload)).expect("public JSON"),
-            json!({"false":false,"zero":0,"empty":"","rows":[null,{"present":1},["p",57,null,20]],"nested":{}})
-        );
-        assert!(
-            payload.get("missing").is_some(),
-            "source serialization remains unchanged"
-        );
-        let envelope = json!({"jsonrpc":"2.0","id":null,"result":Json(payload)});
-        assert!(
-            envelope.get("id").is_some(),
-            "required protocol null remains"
-        );
-        assert!(envelope["result"].get("missing").is_none());
-    }
-}

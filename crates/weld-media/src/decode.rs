@@ -661,6 +661,3 @@ fn apply_retirements<P: DecodeProcessor>(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

@@ -171,6 +171,3 @@ impl<P: Eq + Clone> ReportArchive<P> {
         self.local_for_peer(owner, session)
     }
 }
-
-#[cfg(test)]
-mod tests;

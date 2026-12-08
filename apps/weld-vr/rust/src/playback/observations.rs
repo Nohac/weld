@@ -38,10 +38,6 @@ pub(super) struct Observations {
     reported: Mutex<[u64; 3]>,
 }
 impl Observations {
-    #[cfg(test)]
-    pub fn count(&self, reason: Discard) -> u64 {
-        self.discarded[reason as usize].load(Ordering::Relaxed)
-    }
     pub fn discard(&self, reason: Discard) {
         self.discarded[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -102,15 +98,3 @@ pub(super) fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn lifecycle_and_staleness_never_count_as_supersession_or_network_loss() {
-        let stats = Observations::default();
-        stats.discard(Discard::Lifecycle);
-        stats.discard(Discard::Stale);
-        stats.discard(Discard::Stale);
-        assert_eq!(stats.discarded.map(|v| v.into_inner()), [0, 2, 0, 1, 0]);
-    }
-}

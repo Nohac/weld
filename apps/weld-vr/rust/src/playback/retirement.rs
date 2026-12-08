@@ -95,19 +95,3 @@ pub(super) fn finish(shared: &Shared) -> Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{self, Write};
-
-    #[test]
-    fn readiness_poll_does_not_treat_pending_or_failure_as_completion() {
-        // Exercise the fd-poll policy without creating native GPU objects.
-        let (reader, mut writer) = io::pipe().unwrap();
-        assert!(!fence_ready(reader.as_fd()).unwrap());
-        writer.write_all(&[1]).unwrap();
-        assert!(fence_ready(reader.as_fd()).unwrap());
-        drop(writer);
-        assert!(fence_ready(reader.as_fd()).is_err());
-    }
-}

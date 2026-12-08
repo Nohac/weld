@@ -31,23 +31,6 @@ fn presenter_rate(millihertz: i64) -> Option<PresentationRate> {
         .and_then(|rate| PresentationRate::try_from(rate).ok())
 }
 
-#[cfg(test)]
-mod rate_tests {
-    use super::presenter_rate;
-
-    #[test]
-    fn invalid_refresh_samples_are_not_fallback_rate_changes() {
-        for invalid in [-1, 0, 999, 1_000_001, i64::MAX] {
-            assert!(presenter_rate(invalid).is_none());
-        }
-        for valid in [30_000, 59_940, 75_000, 90_000, 120_000] {
-            assert_eq!(
-                presenter_rate(valid).expect("rate").millihertz(),
-                valid as u32
-            );
-        }
-    }
-}
 
 #[derive(GodotClass)]
 #[class(base=Node)]

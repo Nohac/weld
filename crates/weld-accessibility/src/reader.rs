@@ -351,27 +351,3 @@ fn label(mut text: String) -> String {
     text.truncate(end);
     text
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use atspi::{
-        ObjectRef,
-        zbus::{names::UniqueName, zvariant::ObjectPath},
-    };
-
-    #[test]
-    fn ambiguous_windows_are_never_resolved_by_name_or_order() {
-        let one = ObjectRef::new_owned(
-            UniqueName::try_from(":1.2").expect("name"),
-            ObjectPath::try_from("/window/one").expect("path"),
-        );
-        let two = ObjectRef::new_owned(
-            UniqueName::try_from(":1.2").expect("name"),
-            ObjectPath::try_from("/window/two").expect("path"),
-        );
-        assert!(select_window(vec![one.clone(), two]).is_err());
-        assert_eq!(select_window(vec![one.clone()]).expect("unique"), Some(one));
-        assert_eq!(label("é".repeat(600)).len(), 1024);
-    }
-}

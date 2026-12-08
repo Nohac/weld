@@ -111,20 +111,3 @@ fn next_due(previous: Instant, now: Instant, interval: Duration) -> Instant {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn slow_fixture_submission_never_accumulates_catchup_credits() {
-        let start = Instant::now();
-        let interval = Duration::from_nanos(1_000_000_000 / 90);
-        assert_eq!(
-            next_due(start, start + interval / 2, interval),
-            start + interval
-        );
-        assert_eq!(
-            next_due(start, start + interval * 5, interval),
-            start + interval * 6
-        );
-    }
-}

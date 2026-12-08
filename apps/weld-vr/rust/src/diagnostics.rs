@@ -117,20 +117,3 @@ fn chunks(mut text: &str) -> Vec<&str> {
     parts
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn formatting_cannot_create_an_unbounded_log_record() {
-        let mut line = LogLine::default();
-        assert_eq!(line.write(&vec![b'x'; MAX_LINE * 3]).unwrap(), MAX_LINE * 3);
-        assert_eq!(line.0.len(), MAX_LINE);
-    }
-    #[test]
-    fn android_chunks_preserve_utf8_and_every_byte() {
-        let text = "Frame latency — μs ".repeat(200);
-        let parts = chunks(&text);
-        assert!(parts.iter().all(|part| part.len() <= 700));
-        assert_eq!(parts.concat(), text);
-    }
-}

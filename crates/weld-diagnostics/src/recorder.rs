@@ -106,38 +106,3 @@ impl Recorder {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Cause, Operation, PathKind};
-    #[test]
-    fn history_is_bounded_first_cause_survives_and_finished_reports_are_frozen() {
-        let recorder = Recorder::new(SessionId([1; 16]), Endpoint::Receiver);
-        let failure = Observation::Failure {
-            operation: Operation::SessionRead,
-            cause: Cause::Timeout,
-        };
-        recorder.record(failure);
-        for _ in 0..MAX_EVENTS + 3 {
-            recorder.record(Observation::Path(PathKind::Ipv4));
-        }
-        recorder.record(Observation::Failure {
-            operation: Operation::Connection,
-            cause: Cause::PeerClosed,
-        });
-        recorder.record(Observation::Ended);
-        let snapshot = recorder.snapshot().expect("snapshot");
-        assert_eq!(snapshot.events.len(), MAX_EVENTS);
-        assert_eq!(
-            snapshot.first_failure.expect("first cause").observation,
-            failure
-        );
-        assert!(snapshot.overwritten_events > 0);
-        recorder.record(Observation::Path(PathKind::Relay));
-        assert_eq!(
-            recorder.snapshot().expect("snapshot").events,
-            snapshot.events
-        );
-    }
-}

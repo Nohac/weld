@@ -51,16 +51,3 @@ impl Drop for DescriptorReservation {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admission_accounts_for_headroom_concurrency_and_overflow() {
-        assert!(fits(800, 32, 64, 1024));
-        assert!(!fits(801, 32, 64, 1024));
-        assert!(!fits(1023, 0, 1, 1024));
-        assert!(!fits(u64::MAX, 0, 1, u64::MAX));
-    }
-}

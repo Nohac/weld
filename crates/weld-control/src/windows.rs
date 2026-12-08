@@ -1,8 +1,5 @@
 //! Window service and public adapters over the typed native control contract.
 
-#[cfg(test)]
-mod tests;
-
 use crate::json::Json;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;

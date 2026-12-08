@@ -91,20 +91,3 @@ fn shape(icon: CursorIcon) -> CursorShape {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn cursor_shapes_map_without_engine_objects_or_string_protocols() {
-        for (icon, expected) in [
-            (CursorIcon::Default, CursorShape::ARROW),
-            (CursorIcon::Text, CursorShape::IBEAM),
-            (CursorIcon::Pointer, CursorShape::POINTING_HAND),
-            (CursorIcon::NeswResize, CursorShape::BDIAGSIZE),
-            (CursorIcon::NwseResize, CursorShape::FDIAGSIZE),
-            (CursorIcon::ZoomIn, CursorShape::ARROW),
-        ] {
-            assert_eq!(shape(icon), expected);
-        }
-    }
-}

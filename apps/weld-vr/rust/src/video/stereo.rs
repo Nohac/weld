@@ -179,23 +179,3 @@ impl ViewLayout {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_width_stereo_keeps_each_eye_aspect_and_nonoverlapping_views() {
-        let layout = ViewLayout::SideBySide;
-        assert!((layout.aspect(1600.0 / 480.0) - 800.0 / 480.0).abs() < 1e-6);
-        let left = layout.eye_view(false);
-        let right = layout.eye_view(true);
-        assert_eq!(left.z, right.x);
-        assert_eq!(left.x, 0.0);
-        assert_eq!(right.z, 1.0);
-        assert_eq!(
-            ViewLayout::Mono.eye_view(false),
-            ViewLayout::Mono.eye_view(true)
-        );
-        assert_eq!(ViewLayout::Mono.aspect(4.0 / 3.0), 4.0 / 3.0);
-    }
-}

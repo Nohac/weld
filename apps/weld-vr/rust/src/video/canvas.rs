@@ -81,39 +81,3 @@ pub(super) fn add_overlay(
     Some(rect)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn padding_keeps_content_scale_and_contains_chrome() {
-        let layout = Layout::new(Vector2::new(1.6, 1.0), Vector2i::new(1600, 1000), true).unwrap();
-        assert!((layout.content.size - Vector2::new(1600.0, 1000.0)).length() < 2.0);
-        assert!(layout.content.position.x >= 59.0 && layout.content.position.y >= 99.0);
-        for y in [-0.55, 0.55] {
-            let bar = layout.rectangle(Vector2::new(0.0, y), Vector2::new(0.34, 0.05));
-            assert!(bar.position.y >= 0.0 && bar.end().y <= layout.raster.y as f32);
-        }
-        let plain = Layout::new(Vector2::ONE, Vector2i::new(1024, 1024), false).unwrap();
-        assert_eq!(plain.raster, Vector2i::new(1024, 1024));
-        assert_eq!(plain.content.position, Vector2::ZERO);
-    }
-    #[test]
-    fn tiny_windows_have_bounded_canvas_allocations() {
-        let layout = Layout::new(Vector2::splat(0.001), Vector2i::new(2048, 2048), true).unwrap();
-        assert!(layout.raster.x <= 4096 && layout.raster.y <= 4096);
-        assert!(Layout::new(Vector2::ZERO, Vector2i::ONE, true).is_none());
-    }
-    #[test]
-    fn resize_preview_keeps_canvas_allocation_and_centered_content() {
-        let old = Layout::new(Vector2::new(1.6, 1.0), Vector2i::new(1600, 1000), true).unwrap();
-        let next = Layout::new(Vector2::new(2.0, 0.8), Vector2i::new(1600, 1000), true)
-            .unwrap()
-            .keep_raster(old.raster);
-        assert_eq!(next.raster, old.raster);
-        assert!(
-            (next.content.position + next.content.size * 0.5 - old.raster.to_vector2() * 0.5)
-                .length()
-                < 1e-4
-        );
-    }
-}

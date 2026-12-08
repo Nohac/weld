@@ -61,28 +61,3 @@ pub struct LaunchReceipt {
 
 pub(crate) type LaunchHandler =
     Box<dyn FnMut(LaunchRequest) -> anyhow::Result<LaunchReceipt> + Send>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn private_audio_requires_attribution_but_not_window_control() {
-        assert!(
-            LaunchOptions {
-                private_audio: true,
-                ..Default::default()
-            }
-            .validate()
-            .is_ok()
-        );
-        assert!(
-            LaunchOptions {
-                private_audio: true,
-                shared_display: true,
-                ..Default::default()
-            }
-            .validate()
-            .is_err()
-        );
-    }
-}

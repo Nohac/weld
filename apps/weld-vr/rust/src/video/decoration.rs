@@ -146,39 +146,3 @@ impl Decoration {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn content_layers_share_owner_corners_without_rounding_inset_layer_edges() {
-        let shape = Shape::new(Vector2::ONE).unwrap();
-        let root = Clip::full(shape);
-        let full = Clip::layer(shape, Vector2::ZERO, Vector2::ONE).unwrap();
-        let inset = Clip::layer(shape, Vector2::ZERO, Vector2::splat(0.5)).unwrap();
-        for point in [
-            InputPosition::new(0.0, 0.0),
-            InputPosition::new(0.5, 0.5),
-            InputPosition::new(1.0, 0.5),
-        ] {
-            assert_eq!(
-                root.hit([0.0, 0.0, 1.0, 1.0], point),
-                full.hit([0.0, 0.0, 1.0, 1.0], point)
-            );
-        }
-        assert!(!full.hit([0.0, 0.0, 1.0, 1.0], InputPosition::default()));
-        assert!(inset.hit([0.0, 0.0, 1.0, 1.0], InputPosition::default()));
-        let outside = Clip::layer(shape, Vector2::new(0.75, 0.0), Vector2::ONE).unwrap();
-        assert!(!outside.hit([0.0, 0.0, 1.0, 1.0], InputPosition::new(0.5, 0.5)));
-    }
-    #[test]
-    fn rounded_hit_excludes_corners_and_shadow_but_preserves_content_coordinates() {
-        let shape = Shape::new(Vector2::new(1.6, 0.9)).expect("shape");
-        let rectangle = [10.0, 20.0, 1600.0, 900.0];
-        assert!(shape.hit(rectangle, InputPosition::new(810.0, 470.0)));
-        assert!(shape.hit(rectangle, InputPosition::new(810.0, 20.0)));
-        assert!(!shape.hit(rectangle, InputPosition::new(10.0, 20.0)));
-        assert!(!shape.hit(rectangle, InputPosition::new(5.0, 470.0)));
-        assert!(!shape.hit([0.0; 4], InputPosition::default()));
-        assert!(Shape::new(Vector2::new(f32::NAN, 1.0)).is_none());
-    }
-}

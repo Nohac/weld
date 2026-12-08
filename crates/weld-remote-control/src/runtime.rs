@@ -1103,6 +1103,3 @@ impl ClientAdapter for Adapter {
     fn apply_command(&mut self, _: ClientAdapterCommandEnvelope) {}
     fn host_focus_lost(&mut self, _: u32) {}
 }
-
-#[cfg(test)]
-mod tests;

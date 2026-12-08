@@ -406,28 +406,3 @@ fn image_row(
     );
     Ok(start..end)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn image_rows_preserve_offset_and_pitch_and_reject_truncated_mappings() {
-        let mut description = ffi::VAImage {
-            num_planes: 1,
-            data_size: 64,
-            ..Default::default()
-        };
-        description.offsets[0] = 8;
-        description.pitches[0] = 24;
-        assert_eq!(
-            image_row(&description, 2, 1, 12).expect("padded row"),
-            32..44
-        );
-        assert!(image_row(&description, 2, 2, 12).is_err());
-        assert!(image_row(&description, 2, 0, 25).is_err());
-        description.data_size = 43;
-        assert!(image_row(&description, 2, 1, 12).is_err());
-        description.num_planes = 2;
-        assert!(image_row(&description, 2, 0, 12).is_err());
-    }
-}

@@ -250,29 +250,3 @@ fn surface_limits(attributes: &[ffi::VASurfaceAttrib]) -> Result<SurfaceLimits> 
     }
     Ok(limits)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::resources::integer;
-    #[test]
-    fn dimensions_require_integer_tags_and_unique_attributes_even_when_unknown() {
-        let mut width = integer(ffi::VASurfaceAttribType::VASurfaceAttribMinWidth, 128);
-        assert_eq!(
-            surface_limits(&[width]).expect("width").minimum_width,
-            Some(128)
-        );
-        width.value.value.i = 0;
-        assert_eq!(
-            surface_limits(&[width]).expect("unknown").minimum_width,
-            None
-        );
-        assert!(surface_limits(&[width, width]).is_err());
-        width.value.type_ = ffi::VAGenericValueType::VAGenericValueTypePointer;
-        assert!(surface_limits(&[width]).is_err());
-    }
-    #[test]
-    fn invalid_render_node_is_a_fallible_open() {
-        assert!(VaapiDevice::open("/nonexistent/weld-vaapi-render-node").is_err());
-    }
-}

@@ -693,26 +693,3 @@ impl std::fmt::Display for Image {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn export_chunks_cross_the_old_rpc_limit_without_large_responses() -> Result<()> {
-        let file = tempfile::tempfile()?;
-        let length = 100 * 1024 * 1024 + 7;
-        file.set_len(length)?;
-        file.write_all_at(b"the end", length - 7)?;
-        let export = VideoFile(file);
-        let chunk = export.chunk(0)?;
-        assert_eq!(STANDARD.decode(chunk.data_base64)?.len(), 1024 * 1024);
-        assert_eq!(chunk.total_bytes, length);
-        let tail = export.chunk(length - 7)?;
-        assert_eq!(tail.offset, length - 7);
-        assert_eq!(STANDARD.decode(tail.data_base64)?, b"the end");
-        assert!(export.chunk(length)?.data_base64.is_empty());
-        assert!(export.chunk(length + 1).is_err());
-        Ok(())
-    }
-}

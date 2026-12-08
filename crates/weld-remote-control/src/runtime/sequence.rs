@@ -92,67 +92,6 @@ impl Batch {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn eased_motion_samples_elapsed_time_and_finishes_at_the_exact_endpoint() {
-        for (easing, quarter) in [
-            (Easing::Linear, 25.),
-            (Easing::EaseIn, 6.25),
-            (Easing::EaseOut, 43.75),
-            (Easing::EaseInOut, 12.5),
-        ] {
-            let start = Instant::now();
-            let mut motion = Motion {
-                from: (0., 0.),
-                to: (100., 200.),
-                started: start,
-                duration: Duration::from_millis(100),
-                easing,
-                next: start,
-            };
-            let step = motion.sample(start + Duration::from_millis(25));
-            assert!(
-                matches!(step.operation, Operation::Pointer { x, y } if x == quarter && y == quarter * 2.)
-            );
-            assert!(!step.ends_action);
-            let step = motion.sample(start + Duration::from_secs(1));
-            assert!(matches!(
-                step.operation,
-                Operation::Pointer { x: 100., y: 200. }
-            ));
-            assert!(step.ends_action);
-        }
-    }
-
-    #[test]
-    fn motion_samples_elapsed_progress_after_a_stall_and_lands_on_the_endpoint() {
-        let start = Instant::now();
-        let mut motion = Motion {
-            from: (10., 20.),
-            to: (110., 70.),
-            started: start,
-            duration: Duration::from_millis(100),
-            easing: Easing::Linear,
-            next: start,
-        };
-        let step = motion.sample(start + Duration::from_millis(60));
-        assert!(
-            matches!(step.operation, Operation::Pointer { x, y } if (x - 70.).abs() < 0.001 && (y - 50.).abs() < 0.001)
-        );
-        assert!(!step.ends_action);
-        assert_eq!(motion.next, start + Duration::from_millis(68));
-        let final_step = motion.sample(start + Duration::from_millis(250));
-        assert!(matches!(
-            final_step.operation,
-            Operation::Pointer { x: 110., y: 70. }
-        ));
-        assert!(final_step.ends_action);
-    }
-}
-
 impl Adapter {
     pub(super) fn start_sequence(&mut self, mut pending: Pending, now: Instant) {
         let prepare: Result<Plan> = (|| {

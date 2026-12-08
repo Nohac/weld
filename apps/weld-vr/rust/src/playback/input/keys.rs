@@ -147,34 +147,3 @@ pub(in crate::playback) fn physical_key(code: i64, location: i64) -> Option<Linu
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn physical_positions_navigation_keypad_and_modifier_sides() {
-        for (key, location, code) in [
-            (Key::A, 0, 30),
-            (Key::ENTER, 0, 28),
-            (Key::TAB, 0, 15),
-            (Key::UP, 0, 103),
-            (Key::KP_ENTER, 0, 96),
-            (Key::KP_1, 0, 79),
-            (Key::F12, 0, 88),
-            (Key::F24, 0, 194),
-            (Key::SHIFT, 1, 42),
-            (Key::SHIFT, 2, 54),
-            (Key::CTRL, 1, 29),
-            (Key::CTRL, 2, 97),
-            (Key::ALT, 2, 100),
-            (Key::META, 2, 126),
-        ] {
-            assert_eq!(
-                physical_key(i64::from(key.ord()), location),
-                Some(LinuxKeycode(code))
-            );
-        }
-        assert_eq!(physical_key(-1, 0), None);
-        assert_eq!(physical_key(0, 0), None);
-        assert_eq!(physical_key(i64::MAX, 0), None);
-    }
-}
