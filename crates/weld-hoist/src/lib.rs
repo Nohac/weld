@@ -32,7 +32,7 @@ pub use weld_hoist_ui::{
     ReclaimHoist,
 };
 
-const RECLAIM_CONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
+const RECLAIM_CONFIGURE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HoistedWindow {
@@ -57,6 +57,17 @@ impl LoopbackReceiver {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum ReclaimTarget {
+    Local {
+        resize_required: bool,
+        resize_request_observed: bool,
+    },
+    Remote {
+        after_revision: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
 enum SessionState {
     Mapping,
     Active,
@@ -65,9 +76,7 @@ enum SessionState {
     Reclaiming {
         scope: ReclaimScope,
         target_size: UVec2,
-        resize_required: bool,
-        resize_request_observed: bool,
-        remote_after_revision: Option<u64>,
+        target: ReclaimTarget,
         deadline: Instant,
     },
 }

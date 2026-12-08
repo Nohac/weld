@@ -350,18 +350,14 @@ fn hoist_uses_an_independent_relocated_client_and_restores_after_ordered_unmap()
         && let SessionState::Reclaiming {
             scope,
             target_size,
-            resize_required,
-            resize_request_observed,
-            remote_after_revision,
+            target,
             ..
         } = session.state
     {
         session.state = SessionState::Reclaiming {
             scope,
             target_size,
-            resize_required,
-            resize_request_observed,
-            remote_after_revision,
+            target,
             deadline: Instant::now() - Duration::from_millis(1),
         };
     }
@@ -462,18 +458,14 @@ fn reclaim_is_atomic_for_independent_same_client_peers_and_allows_a_new_family()
             && let SessionState::Reclaiming {
                 scope,
                 target_size,
-                resize_required,
-                resize_request_observed,
-                remote_after_revision,
+                target,
                 ..
             } = session.state
         {
             session.state = SessionState::Reclaiming {
                 scope,
                 target_size,
-                resize_required,
-                resize_request_observed,
-                remote_after_revision,
+                target,
                 deadline: Instant::now() - Duration::from_millis(1),
             };
         }
@@ -516,5 +508,157 @@ fn reclaim_is_atomic_for_independent_same_client_peers_and_allows_a_new_family()
         app.world()
             .get::<HoistPlaceholder>(blocked_window)
             .is_some()
+    );
+}
+
+#[derive(Clone)]
+struct RemoteTestEndpoint {
+    source: ClientSourceId,
+    unmaps: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl weld_hoist_core::HoistEndpoint for RemoteTestEndpoint {
+    fn has_local_receiver(&self) -> bool {
+        false
+    }
+
+    fn destination(&self, source: weld_client::ClientSurfaceId) -> weld_client::ClientSurfaceId {
+        weld_hoist_core::loopback_registration(LOCAL_SOURCE, self.source)
+            .1
+            .destination(source)
+    }
+
+    fn map(
+        &self,
+        session: weld_hoist_core::HoistSessionId,
+        source: weld_client::ClientSurfaceId,
+    ) -> weld_client::ClientAdapterCommandEnvelope {
+        weld_client::ClientAdapterCommandEnvelope::new(
+            self.source,
+            weld_hoist_core::HoistEndpointCommand::Map { session, source },
+        )
+    }
+
+    fn unmap(
+        &self,
+        source: weld_client::ClientSurfaceId,
+    ) -> weld_client::ClientAdapterCommandEnvelope {
+        self.unmaps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        weld_client::ClientAdapterCommandEnvelope::new(
+            self.source,
+            weld_hoist_core::HoistEndpointCommand::Unmap { source },
+        )
+    }
+}
+
+#[test]
+fn remote_reclaim_unmaps_immediately_paces_visible_resize_and_restores_hidden_immediately() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use weld_app::surface::{SurfaceAction, SurfaceCommitRevisions, take_surface_actions};
+    use weld_window::WindowVisibility;
+
+    let (mut app, _) = test_app();
+    let unmaps = Arc::new(AtomicUsize::new(0));
+    let remote = app
+        .world_mut()
+        .resource_mut::<HoistEndpointRegistry>()
+        .register(RemoteTestEndpoint {
+            source: ClientSourceId::new(2),
+            unmaps: unmaps.clone(),
+        })
+        .expect("register remote endpoint");
+
+    // 1. Visible host window: unmaps remote immediately, keeps placeholder while waiting for
+    //    host resize commit, paces presentation so the client redraws, and restores on commit.
+    let visible_surface = surface_for_client(LOCAL_SOURCE, 20, 1);
+    let visible_client = map_surface(&mut app, visible_surface, None, WindowDecoration::ServerSide);
+    let visible_window = window_for_client(&mut app, visible_client);
+    app.world_mut()
+        .entity_mut(visible_window)
+        .insert(WindowVisibility::Visible);
+    app.world_mut().write_message(HoistWindow {
+        window: visible_window,
+        endpoint: Some(remote),
+    });
+    app.update();
+    let session = app
+        .world()
+        .get::<crate::HoistedWindow>(visible_window)
+        .expect("hoisted")
+        .session();
+    let _ = take_surface_actions(app.world_mut());
+
+    app.world_mut().write_message(ReclaimHoist { session });
+    app.update();
+    assert_eq!(
+        unmaps.load(Ordering::Relaxed),
+        1,
+        "remote endpoint must unmap immediately on reclaim"
+    );
+    assert!(
+        app.world().get::<HoistPlaceholder>(visible_window).is_some(),
+        "visible host window keeps placeholder until resized commit arrives"
+    );
+    assert!(
+        take_surface_actions(app.world_mut())
+            .into_iter()
+            .any(|action| matches!(
+                action,
+                SurfaceAction::SetPresentation {
+                    surface,
+                    rate: Some(_),
+                } if surface == visible_surface
+            )),
+        "visible reclaiming surface must receive presentation pacing to redraw"
+    );
+
+    // Simulate client committing its resized host buffer.
+    app.world_mut()
+        .resource_mut::<SurfaceCommitRevisions>()
+        .record_commit(visible_surface);
+    app.update();
+    app.update();
+    assert!(
+        app.world().get::<HoistPlaceholder>(visible_window).is_none(),
+        "visible host window restores once resized commit arrives"
+    );
+    assert_eq!(
+        unmaps.load(Ordering::Relaxed),
+        1,
+        "remote endpoint must not be unmapped twice"
+    );
+
+    // 2. Hidden host window (e.g. inactive workspace): unmaps remote and restores immediately
+    //    without waiting in Reclaiming.
+    let hidden_surface = surface_for_client(LOCAL_SOURCE, 21, 1);
+    let hidden_client = map_surface(&mut app, hidden_surface, None, WindowDecoration::ServerSide);
+    let hidden_window = window_for_client(&mut app, hidden_client);
+    app.world_mut()
+        .entity_mut(hidden_window)
+        .insert(WindowVisibility::Hidden);
+    app.world_mut().write_message(HoistWindow {
+        window: hidden_window,
+        endpoint: Some(remote),
+    });
+    app.update();
+    let hidden_session = app
+        .world()
+        .get::<crate::HoistedWindow>(hidden_window)
+        .expect("hidden hoisted")
+        .session();
+
+    app.world_mut().write_message(ReclaimHoist {
+        session: hidden_session,
+    });
+    app.update();
+    assert_eq!(unmaps.load(Ordering::Relaxed), 2);
+    app.update();
+    assert!(
+        app.world().get::<HoistPlaceholder>(hidden_window).is_none(),
+        "hidden host window restores immediately without waiting for resize commit"
     );
 }

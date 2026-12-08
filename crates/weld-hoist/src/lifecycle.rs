@@ -14,6 +14,7 @@ use bevy::{
 };
 use weld_app::{
     client::ClientAdapterCommandQueue,
+    output::PresentationRate,
     surface::{
         ClientId, ClientSource, ClientToplevel, ClientWindowMetadata, MappedSurface, SurfaceAction,
         SurfaceActionQueue, SurfaceCommitRevisions,
@@ -35,7 +36,7 @@ use weld_window::{
 use crate::{
     ActiveHoistFamily, HoistDetached, HoistEndpointRegistry, HoistFamilyAssignments,
     HoistMembership, HoistSession, HoistWindow, HoistedWindow, LoopbackReceiver, NextHoistFamilyId,
-    NextHoistSessionId, PlannedHoist, RECLAIM_CONFIGURE_TIMEOUT, SessionState,
+    NextHoistSessionId, PlannedHoist, RECLAIM_CONFIGURE_TIMEOUT, ReclaimTarget, SessionState,
 };
 
 #[derive(SystemParam)]
@@ -432,7 +433,15 @@ pub(super) struct MaintainParams<'w, 's> {
     dismissals: MessageReader<'w, 's, DismissHoistTombstone>,
     sessions: Query<'w, 's, (Entity, &'static mut HoistSession)>,
     source_clients: Query<'w, 's, Option<&'static MappedSurface>, With<ClientToplevel>>,
-    windows: Query<'w, 's, (&'static WindowGeometry, Option<&'static WindowOutput>)>,
+    windows: Query<
+        'w,
+        's,
+        (
+            &'static WindowGeometry,
+            Option<&'static WindowOutput>,
+            Option<&'static WindowVisibility>,
+        ),
+    >,
     fullscreen: Query<'w, 's, (), With<weld_window::fullscreen::WindowFullscreen>>,
     tiled: Query<'w, 's, (), With<weld_window::TiledWindow>>,
     receivers: Query<
@@ -564,6 +573,7 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
                 .is_some_and(|receiver| params.receivers.contains(receiver));
             if !destination_alive {
                 restore_source(&mut params.commands, entity, &session, &params.windows);
+                params.redraw.write(RequestRedraw);
             }
             continue;
         }
@@ -580,6 +590,7 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
                 .push(endpoint.unmap(session.surface));
             session.detach_on_restore = true;
             session.state = SessionState::Unmapping;
+            params.redraw.write(RequestRedraw);
             continue;
         }
         if !matches!(session.state, SessionState::Active)
@@ -592,9 +603,11 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
                 .adapter_commands
                 .push(endpoint.unmap(session.surface));
             session.state = SessionState::Unmapping;
+            params.redraw.write(RequestRedraw);
             continue;
         };
-        let Ok((source_geometry, source_output)) = params.windows.get(source) else {
+        let Ok((source_geometry, source_output, source_visibility)) = params.windows.get(source)
+        else {
             continue;
         };
         let fullscreen = params.fullscreen.contains(source);
@@ -606,6 +619,12 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
         let target_size = rounded_client_size((source_geometry.size - insets).max(Vec2::ONE));
         if !endpoint.has_local_receiver() {
             let after_revision = params.revisions.revision(session.surface);
+            // Release the remote endpoint immediately so the remote client can switch
+            // applications without waiting on host-side window resizing, and so the host
+            // resets preferred scale and presentation ownership right away.
+            params
+                .adapter_commands
+                .push(endpoint.unmap(session.surface));
             params.actions.push(SurfaceAction::Resize {
                 layout: if params.tiled.contains(source) {
                     weld_client::ToplevelLayout::Tiled
@@ -617,14 +636,26 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
                 resizing: false,
                 fullscreen,
             });
-            session.state = SessionState::Reclaiming {
-                scope: ReclaimScope::Family,
-                target_size,
-                resize_required: true,
-                resize_request_observed: true,
-                remote_after_revision: Some(after_revision),
-                deadline: Instant::now() + RECLAIM_CONFIGURE_TIMEOUT,
-            };
+            let host_visible = source_visibility
+                .is_none_or(|visibility| *visibility == WindowVisibility::Visible);
+            if host_visible {
+                // Temporarily pace the reclaimed surface while the placeholder remains visible
+                // so frame-callback-gated Wayland clients repaint at the host tile size before
+                // the placeholder is removed.
+                params.actions.push(SurfaceAction::SetPresentation {
+                    surface: session.surface,
+                    rate: Some(PresentationRate::HZ_60),
+                });
+                session.state = SessionState::Reclaiming {
+                    scope: ReclaimScope::Family,
+                    target_size,
+                    target: ReclaimTarget::Remote { after_revision },
+                    deadline: Instant::now() + RECLAIM_CONFIGURE_TIMEOUT,
+                };
+            } else {
+                session.state = SessionState::Unmapping;
+            }
+            params.redraw.write(RequestRedraw);
             continue;
         }
         let Some(receiver) = session.receiver else {
@@ -652,11 +683,13 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
         session.state = SessionState::Reclaiming {
             scope: ReclaimScope::Family,
             target_size,
-            resize_required,
-            resize_request_observed: false,
-            remote_after_revision: None,
+            target: ReclaimTarget::Local {
+                resize_required,
+                resize_request_observed: false,
+            },
             deadline: Instant::now() + RECLAIM_CONFIGURE_TIMEOUT,
         };
+        params.redraw.write(RequestRedraw);
     }
 }
 
@@ -671,44 +704,54 @@ pub(super) fn complete_reclaims(
     revisions: Res<SurfaceCommitRevisions>,
     endpoints: Res<HoistEndpointRegistry>,
     mut adapter_commands: ResMut<ClientAdapterCommandQueue>,
+    mut actions: ResMut<SurfaceActionQueue>,
+    mut redraw: MessageWriter<RequestRedraw>,
     mut scratch: Local<CompleteScratch>,
 ) {
     scratch.families.clear();
     let now = Instant::now();
+    let mut waiting = false;
     for (_, mut session) in &mut sessions {
         let SessionState::Reclaiming {
             scope,
             target_size,
-            resize_required,
-            mut resize_request_observed,
-            remote_after_revision,
+            mut target,
             deadline,
         } = session.state
         else {
             continue;
         };
-        let ready = if let Some(after_revision) = remote_after_revision {
-            revisions.revision(session.surface) > after_revision || now >= deadline
-        } else if let Some(receiver) = session.receiver
-            && let Ok(resize) = receivers.get(receiver)
-        {
-            let pending = resize.pending_after_revision(session.destination).is_some();
-            if resize.requested_size() == target_size && pending {
-                resize_request_observed = true;
+        let ready = match &mut target {
+            ReclaimTarget::Remote { after_revision } => {
+                revisions.revision(session.surface) > *after_revision || now >= deadline
             }
-            (resize.requested_size() == target_size
-                && !pending
-                && (!resize_required || resize_request_observed))
-                || now >= deadline
-        } else {
-            true
+            ReclaimTarget::Local {
+                resize_required,
+                resize_request_observed,
+            } => {
+                if let Some(receiver) = session.receiver
+                    && let Ok(resize) = receivers.get(receiver)
+                {
+                    let pending = resize.pending_after_revision(session.destination).is_some();
+                    if resize.requested_size() == target_size && pending {
+                        *resize_request_observed = true;
+                    }
+                    (resize.requested_size() == target_size
+                        && !pending
+                        && (!*resize_required || *resize_request_observed))
+                        || now >= deadline
+                } else {
+                    true
+                }
+            }
         };
+        if !ready {
+            waiting = true;
+        }
         session.state = SessionState::Reclaiming {
             scope,
             target_size,
-            resize_required,
-            resize_request_observed,
-            remote_after_revision,
+            target,
             deadline,
         };
         if let Some((_, family_ready)) = scratch
@@ -721,20 +764,39 @@ pub(super) fn complete_reclaims(
             scratch.families.push((session.family, ready));
         }
     }
+    let mut transitioned = false;
     for (_, mut session) in &mut sessions {
-        let ready = matches!(session.state, SessionState::Reclaiming { .. })
-            && scratch
-                .families
-                .iter()
-                .any(|(family, ready)| *family == session.family && *ready);
+        let SessionState::Reclaiming { target, .. } = session.state else {
+            continue;
+        };
+        let ready = scratch
+            .families
+            .iter()
+            .any(|(family, ready)| *family == session.family && *ready);
         if ready {
-            if let Some(endpoint) = endpoints.endpoint(session.endpoint)
-                && endpoint.is_available()
-            {
-                adapter_commands.push(endpoint.unmap(session.surface));
+            match target {
+                ReclaimTarget::Local { .. } => {
+                    if let Some(endpoint) = endpoints.endpoint(session.endpoint)
+                        && endpoint.is_available()
+                    {
+                        adapter_commands.push(endpoint.unmap(session.surface));
+                    }
+                }
+                ReclaimTarget::Remote { .. } => {
+                    // Release the temporary reclaim presentation override; window activity
+                    // immediately restores output pacing if the window is still visible.
+                    actions.push(SurfaceAction::SetPresentation {
+                        surface: session.surface,
+                        rate: None,
+                    });
+                }
             }
             session.state = SessionState::Unmapping;
+            transitioned = true;
         }
+    }
+    if waiting || transitioned {
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -742,7 +804,11 @@ fn restore_source(
     commands: &mut Commands,
     session_entity: Entity,
     session: &HoistSession,
-    windows: &Query<(&WindowGeometry, Option<&WindowOutput>)>,
+    windows: &Query<(
+        &WindowGeometry,
+        Option<&WindowOutput>,
+        Option<&WindowVisibility>,
+    )>,
 ) {
     let mut client = commands.entity(session.source_client);
     client.remove::<WindowAdmissionHold>();

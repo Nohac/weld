@@ -177,14 +177,11 @@ fn remote_actions(
                             return sessions
                                 .get(existing.session())
                                 .ok()
-                                .filter(|(_, current)| current.endpoint() == endpoint)
-                                .map(|_| (None, endpoint));
-                        }
-                        if sessions.iter().any(|(_, current)| {
-                            current.endpoint() == endpoint
-                                && current.phase() != weld_hoist::HoistSessionPhase::Closed
-                        }) {
-                            return None;
+                                .filter(|(_, current)| {
+                                    current.endpoint() == endpoint
+                                        && current.phase() == weld_hoist::HoistSessionPhase::Active
+                                })
+                                .map(|_| (None, endpoint, Vec::new()));
                         }
                         let toplevel = clients.get(occupant?.entity()).ok()?;
                         if requested_clients.contains(&toplevel.surface.client()) {
@@ -195,15 +192,29 @@ fn remote_actions(
                         }
                         if sessions.iter().any(|(_, current)| {
                             current.surface().client() == toplevel.surface.client()
-                                && current.endpoint() != endpoint
                                 && current.phase() != weld_hoist::HoistSessionPhase::Closed
+                                && (current.endpoint() != endpoint
+                                    || current.phase() != weld_hoist::HoistSessionPhase::Active)
                         }) {
                             return None;
                         }
-                        Some((Some(entity), endpoint))
+                        let replace = sessions
+                            .iter()
+                            .filter_map(|(session_entity, current)| {
+                                (current.endpoint() == endpoint
+                                    && current.phase() == weld_hoist::HoistSessionPhase::Active
+                                    && current.surface().client() != toplevel.surface.client())
+                                .then_some(session_entity)
+                            })
+                            .collect::<Vec<_>>();
+                        Some((Some(entity), endpoint, replace))
                     });
-                if let Some((Some(window), endpoint)) = accepted {
+                let ok = accepted.is_some();
+                if let Some((Some(window), endpoint, replace)) = accepted {
                     requested_endpoints.insert(endpoint);
+                    for previous in replace {
+                        reclaim.write(ReclaimHoist { session: previous });
+                    }
                     if let Ok((_, _, Some(occupant), _)) = windows.get(window)
                         && let Ok(client) = clients.get(occupant.entity())
                     {
@@ -214,7 +225,7 @@ fn remote_actions(
                         endpoint: Some(endpoint),
                     });
                 }
-                let _ = answer.send(accepted.is_some());
+                let _ = answer.send(ok);
             }
             DeviceAction::Release { session, answer } => {
                 if answer.is_closed() {
@@ -319,10 +330,6 @@ fn publish_catalogues(
     );
     publication.retry = false;
     for (id, endpoint) in &devices.endpoints {
-        let occupied = sessions.iter().any(|session| {
-            session.endpoint() == *endpoint
-                && session.phase() != weld_hoist::HoistSessionPhase::Closed
-        });
         let mut catalogue = Vec::new();
         for (window, occupant, hoisted) in &windows {
             let session = hoisted.and_then(|hoisted| sessions.get(hoisted.session()).ok());
@@ -338,7 +345,16 @@ fn publish_catalogues(
             if client.surface.source() != weld_core::WAYLAND_CLIENT_SOURCE {
                 continue;
             }
-            let here = session.is_some_and(|session| session.endpoint() == *endpoint);
+            let here = session.is_some_and(|session| {
+                session.endpoint() == *endpoint
+                    && session.phase() == weld_hoist::HoistSessionPhase::Active
+            });
+            let client_blocked = sessions.iter().any(|current| {
+                current.surface().client() == client.surface.client()
+                    && current.phase() != weld_hoist::HoistSessionPhase::Closed
+                    && (current.endpoint() != *endpoint
+                        || current.phase() != weld_hoist::HoistSessionPhase::Active)
+            });
             catalogue.push(ApplicationInfo {
                 window: window.id.raw(),
                 surface: client.surface,
@@ -348,7 +364,7 @@ fn publish_catalogues(
                 app_id: metadata
                     .map(|metadata| metadata.0.app_id().chars().take(64).collect())
                     .unwrap_or_default(),
-                available: session.is_none() && !occupied,
+                available: session.is_none() && !client_blocked,
                 hoisted_here: here,
             });
         }
