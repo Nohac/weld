@@ -4,7 +4,7 @@
 
 pub use weld_media::DecoderConfig;
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 mod configuration;
 #[cfg(target_os = "android")]
 pub use configuration::stream_configuration;
