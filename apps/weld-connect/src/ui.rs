@@ -7,7 +7,13 @@ use crate::{
 };
 use anyhow::Result;
 use dioxus::prelude::*;
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 #[css_module("/assets/shell.css")]
 struct Styles;
@@ -238,6 +244,7 @@ fn Applications(id: String) -> Element {
     let peer = view.peers.get(&id);
     let connected = peer.is_some_and(|peer| peer.phase == Phase::Connected);
     let applications = peer.map_or(&[][..], |peer| peer.applications.as_slice());
+    let releasing = applications.iter().any(|app| app.hoisted_here);
     let status = peer.map_or("Connecting", |peer| peer.label());
     let name = view
         .hosts
@@ -274,7 +281,7 @@ fn Applications(id: String) -> Element {
                                 p { class: Styles::label, "{application.title}" }
                                 div { class: Styles::detail, "{application.app_id}" }
                             }
-                            button { class: Styles::button, disabled: !application.available && !application.hoisted_here, onclick: {
+                            button { class: Styles::button, disabled: !application.available && !application.hoisted_here && !releasing, onclick: {
                                 let id = id.clone();
                                 let window = application.window;
                                 move |_| {
@@ -299,12 +306,13 @@ fn Stream(id: String, window: u64) -> Element {
     if *target.peek() != (id.clone(), window) {
         target.set((id.clone(), window));
     }
-    let mut active_token = use_signal(|| Option::<StreamToken>::None);
+    let active_token = use_hook(|| Rc::new(Cell::new(Option::<StreamToken>::None)));
     use_effect({
         let mut client = client.clone();
+        let active_token = active_token.clone();
         move || {
             let (identity, window) = target();
-            if let Some(previous) = *active_token.peek() {
+            if let Some(previous) = active_token.take() {
                 let _ = client
                     .session
                     .send(crate::session::Command::Release { token: previous });
@@ -356,8 +364,9 @@ fn Stream(id: String, window: u64) -> Element {
     });
     use_drop({
         let session = client.session.clone();
+        let active_token = active_token.clone();
         move || {
-            if let Some(token) = *active_token.peek() {
+            if let Some(token) = active_token.take() {
                 let _ = session.send(crate::session::Command::Release { token });
             }
         }
@@ -369,6 +378,7 @@ fn Stream(id: String, window: u64) -> Element {
         }
     });
     let overlay = match &client.snapshot.read().stream {
+        StreamPhase::Starting { .. } => Some(("Opening application…".to_owned(), false)),
         StreamPhase::Reconnecting { message, .. } => Some((message.clone(), true)),
         StreamPhase::Error { message } => Some((message.clone(), false)),
         StreamPhase::Idle | StreamPhase::Streaming { .. } => None,

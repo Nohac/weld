@@ -224,12 +224,20 @@ impl Widget for Video {
             return scene;
         }
         let logical = [f64::from(width) / scale, f64::from(height) / scale];
+        let requested_scale_120 = (scale * 120.0).round() as u32;
+        // Mobile hardware decoders (e.g. MediaCodec AV1/H.264) typically cap out at 4K.
+        // Clamping scale to 2x keeps desktop-sized transient commits inside decoder limits
+        // while preserving the same logical viewport size on high-DPI phones.
+        #[cfg(target_os = "android")]
+        let scale_120 = requested_scale_120.min(240);
+        #[cfg(not(target_os = "android"))]
+        let scale_120 = requested_scale_120;
         let preference = WindowPreference {
             size: Extent::new(
                 logical[0].round().max(1.0) as u32,
                 logical[1].round().max(1.0) as u32,
             ),
-            scale_120: (scale * 120.0).round() as u32,
+            scale_120,
         };
         if let Ok(mut current) = self.session.media.preference.lock()
             && *current != Some(preference)

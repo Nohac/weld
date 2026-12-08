@@ -120,6 +120,39 @@ fn stale_release_token_does_not_stop_a_newer_stream() {
     assert_eq!(manager.view.stream, StreamPhase::Idle);
 }
 #[test]
+fn starting_stream_waits_for_deadline_and_cancels_on_matching_release() {
+    let dir = tempfile::tempdir().expect("directory");
+    let mut manager = manager(dir.path());
+    let now = Instant::now();
+    let deadline = now + START_TIMEOUT;
+    let first = StreamToken(1);
+    let second = StreamToken(2);
+
+    manager.stream = StreamLifecycle::Starting {
+        token: second,
+        identity: "host".into(),
+        window: 9,
+        until: deadline,
+    };
+    manager.view.stream = StreamPhase::Starting {
+        identity: "host".into(),
+        window: 9,
+    };
+
+    // Stale release does not cancel the pending start.
+    manager
+        .command(Command::Release { token: first })
+        .expect("ignore stale release");
+    assert_eq!(manager.stream.token(), Some(second));
+
+    // Matching release cancels cleanly.
+    manager
+        .command(Command::Release { token: second })
+        .expect("cancel starting stream");
+    assert!(matches!(manager.stream, StreamLifecycle::Idle));
+    assert_eq!(manager.view.stream, StreamPhase::Idle);
+}
+#[test]
 fn recovery_requires_the_same_host_lifetime_and_application_incarnation() {
     let stream = stream(StreamToken(1));
     let mut application = stream.application.clone();

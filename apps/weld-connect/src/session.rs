@@ -51,6 +51,10 @@ pub struct StreamToken(u64);
 pub enum StreamPhase {
     #[default]
     Idle,
+    Starting {
+        identity: String,
+        window: u64,
+    },
     Streaming {
         identity: String,
         window: u64,
@@ -214,34 +218,62 @@ impl Playback {
 
 enum StreamLifecycle {
     Idle,
+    Starting {
+        token: StreamToken,
+        identity: String,
+        window: u64,
+        until: Instant,
+    },
     Streaming(Playback),
-    Recovering { stream: Playback, until: Instant },
-    Failed { token: StreamToken },
+    Recovering {
+        stream: Playback,
+        until: Instant,
+    },
+    Failed {
+        token: StreamToken,
+    },
 }
 
 impl StreamLifecycle {
     fn token(&self) -> Option<StreamToken> {
         match self {
             Self::Idle => None,
+            Self::Starting { token, .. } | Self::Failed { token } => Some(*token),
             Self::Streaming(stream) | Self::Recovering { stream, .. } => Some(stream.token),
-            Self::Failed { token } => Some(*token),
         }
     }
 
     fn active(&self) -> Option<&Playback> {
         match self {
             Self::Streaming(stream) => Some(stream),
-            Self::Idle | Self::Recovering { .. } | Self::Failed { .. } => None,
+            Self::Idle
+            | Self::Starting { .. }
+            | Self::Recovering { .. }
+            | Self::Failed { .. } => None,
         }
     }
 
-    fn recovery_deadline(&self) -> Option<Instant> {
+    fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Recovering { until, .. } => Some(*until),
+            Self::Starting { until, .. } | Self::Recovering { until, .. } => Some(*until),
             Self::Idle | Self::Streaming(_) | Self::Failed { .. } => None,
         }
     }
+
+    fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Starting { .. } | Self::Streaming(_) | Self::Recovering { .. }
+        )
+    }
 }
+
+enum HoistAttempt {
+    Started,
+    Pending,
+}
+
+const START_TIMEOUT: Duration = Duration::from_secs(6);
 
 enum StreamInterruption {
     Fatal(String),
@@ -338,6 +370,98 @@ impl Manager {
         }
         self.view.stream = StreamPhase::Idle;
     }
+    fn try_hoist(
+        &mut self,
+        identity: &str,
+        window: u64,
+        token: StreamToken,
+    ) -> Result<HoistAttempt> {
+        let peer = self
+            .peers
+            .get_mut(identity)
+            .context("saved host no longer exists")?;
+        let Some(device) = peer.connection.connected() else {
+            return Ok(HoistAttempt::Pending);
+        };
+        let applications = device.control.applications();
+        let target = applications.iter().find(|app| app.window == window);
+        let Some(application) = target
+            .filter(|app| app.available || app.hoisted_here)
+            .cloned()
+        else {
+            // While a previous hoist is still finishing reclaim on the host (or right after a
+            // reconnect before the first catalogue arrives), the window is temporarily unavailable.
+            let settling = applications.is_empty()
+                || applications.iter().any(|app| app.hoisted_here)
+                || target.is_some();
+            ensure!(settling, "application is no longer available");
+            return Ok(HoistAttempt::Pending);
+        };
+        if peer.receiver.is_none() {
+            peer.receiver = Some(media::Receiver::new(
+                device.peer.clone(),
+                self.media.clone(),
+            )?);
+        }
+        device.control.hoist(window)?;
+        if let Some(receiver) = &mut peer.receiver {
+            receiver.select(Some(application.clone()));
+        }
+        self.view.stream = StreamPhase::Streaming {
+            identity: identity.to_owned(),
+            window,
+        };
+        self.stream = StreamLifecycle::Streaming(Playback {
+            token,
+            identity: identity.to_owned(),
+            window,
+            instance: device.instance,
+            application,
+        });
+        Ok(HoistAttempt::Started)
+    }
+
+    fn poll_starting(&mut self, now: Instant) {
+        let StreamLifecycle::Starting {
+            token,
+            identity,
+            window,
+            until,
+        } = &self.stream
+        else {
+            return;
+        };
+        let token = *token;
+        let identity = identity.clone();
+        let window = *window;
+        let until = *until;
+        match self.try_hoist(&identity, window, token) {
+            Ok(HoistAttempt::Started) => {}
+            Ok(HoistAttempt::Pending) if now >= until => {
+                let disconnected = self
+                    .peers
+                    .get(&identity)
+                    .is_some_and(|peer| peer.connection.connected().is_none());
+                let message = if disconnected {
+                    "Host is reconnecting. Choose an application once it is available."
+                } else {
+                    "application is no longer available"
+                };
+                self.stream = StreamLifecycle::Failed { token };
+                self.view.stream = StreamPhase::Error {
+                    message: message.into(),
+                };
+            }
+            Ok(HoistAttempt::Pending) => {}
+            Err(error) => {
+                self.stream = StreamLifecycle::Failed { token };
+                self.view.stream = StreamPhase::Error {
+                    message: format!("{error:#}"),
+                };
+            }
+        }
+    }
+
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Connection(ConnectionRequest::Pair { invitation, name }) => {
@@ -374,59 +498,48 @@ impl Manager {
                 window,
                 token,
             } => {
-                if let StreamLifecycle::Streaming(playback) = &mut self.stream
-                    && playback.identity == identity
-                    && playback.window == window
-                {
-                    playback.token = token;
-                    return Ok(());
+                match &mut self.stream {
+                    StreamLifecycle::Streaming(playback)
+                        if playback.identity == identity && playback.window == window =>
+                    {
+                        playback.token = token;
+                        return Ok(());
+                    }
+                    StreamLifecycle::Starting {
+                        token: active,
+                        identity: active_identity,
+                        window: active_window,
+                        ..
+                    } if *active_identity == identity && *active_window == window => {
+                        *active = token;
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 self.stop_stream();
                 self.view.return_to_apps = None;
-                let result: Result<()> = (|| {
-                    let peer = self
-                        .peers
-                        .get_mut(&identity)
-                        .context("saved host no longer exists")?;
-                    let device = peer.connection.connected().context(
-                        "Host is reconnecting. Choose an application once it is available.",
-                    )?;
-                    let application = device
-                        .control
-                        .applications()
-                        .into_iter()
-                        .find(|app| app.window == window && (app.available || app.hoisted_here))
-                        .context("application is no longer available")?;
-                    if peer.receiver.is_none() {
-                        peer.receiver = Some(media::Receiver::new(
-                            device.peer.clone(),
-                            self.media.clone(),
-                        )?);
+                match self.try_hoist(&identity, window, token) {
+                    Ok(HoistAttempt::Started) => {}
+                    Ok(HoistAttempt::Pending) => {
+                        self.view.stream = StreamPhase::Starting {
+                            identity: identity.clone(),
+                            window,
+                        };
+                        self.stream = StreamLifecycle::Starting {
+                            token,
+                            identity,
+                            window,
+                            until: Instant::now() + START_TIMEOUT,
+                        };
                     }
-                    device.control.hoist(window)?;
-                    if let Some(receiver) = &mut peer.receiver {
-                        receiver.select(Some(application.clone()));
+                    Err(error) => {
+                        self.stream = StreamLifecycle::Failed { token };
+                        self.view.stream = StreamPhase::Error {
+                            message: format!("{error:#}"),
+                        };
+                        return Err(error);
                     }
-                    self.view.stream = StreamPhase::Streaming {
-                        identity: identity.clone(),
-                        window,
-                    };
-                    self.stream = StreamLifecycle::Streaming(Playback {
-                        token,
-                        identity,
-                        window,
-                        instance: device.instance,
-                        application,
-                    });
-                    Ok(())
-                })();
-                if let Err(error) = &result {
-                    self.stream = StreamLifecycle::Failed { token };
-                    self.view.stream = StreamPhase::Error {
-                        message: format!("{error:#}"),
-                    };
                 }
-                result?;
             }
             Command::Release { token } => {
                 if self.stream.token() == Some(token) {
@@ -559,6 +672,7 @@ impl Manager {
                 }
             }
         }
+        self.poll_starting(now);
         self.recover_stream(now);
     }
     fn recover_stream(&mut self, now: Instant) {
@@ -653,7 +767,7 @@ fn run(
             .peers
             .values()
             .filter_map(|peer| peer.connection.deadline())
-            .chain(manager.stream.recovery_deadline())
+            .chain(manager.stream.deadline())
             .chain(
                 manager
                     .peers
@@ -661,7 +775,7 @@ fn run(
                     .filter_map(|peer| peer.receiver.as_ref().and_then(media::Receiver::deadline)),
             )
             .min();
-        let idle = if manager.stream.active().is_some() || manager.pairing.is_some() {
+        let idle = if manager.stream.is_busy() || manager.pairing.is_some() {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(1)
