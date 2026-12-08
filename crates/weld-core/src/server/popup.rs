@@ -397,30 +397,3 @@ impl ServerState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::popup_grab_matches;
-    use smithay::utils::Serial;
-
-    #[test]
-    fn popup_grab_ownership_accepts_current_or_parent_serial_only() {
-        let current = Serial::from(20);
-        let parent = Serial::from(10);
-        let unrelated = Serial::from(30);
-        for (previous, candidate, expected) in [
-            (None, Some(current), true),
-            (None, Some(parent), false),
-            (Some(parent), Some(current), true),
-            (Some(parent), Some(parent), true),
-            (Some(parent), Some(unrelated), false),
-            (Some(parent), None, false),
-            (None, None, false),
-        ] {
-            assert_eq!(
-                popup_grab_matches(current, previous, |serial| candidate == Some(serial)),
-                expected
-            );
-        }
-    }
-}

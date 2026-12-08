@@ -6,14 +6,11 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-# Keep normal runs, policy tests and benchmarks on the same desktop graph.
-default = ["test-support"]
 profiling-tracy = [
   "bevy/trace_tracy",
   "dep:tracing-tracy",
   "weld-core/profiling-tracy",
 ]
-test-support = ["weld-app/test-support"]
 
 [dependencies]
 weld-sway-config.workspace = true
@@ -62,21 +59,17 @@ tempfile = "3"
 indoc.workspace = true
 weld-ssd-config.workspace = true
 tokio.workspace = true
-weld-app = { workspace = true, features = ["test-support"] }
 pollster.workspace = true
 wgpu = { workspace = true, features = ["vulkan"] }
 
 [[bench]]
 name = "shell_main"
 harness = false
-required-features = ["test-support"]
 
 [[bench]]
 name = "shell_render"
 harness = false
-required-features = ["test-support"]
 
 [[bench]]
 name = "paced_render"
 harness = false
-required-features = ["test-support"]

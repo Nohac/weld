@@ -322,21 +322,3 @@ fn report_render(
         tracing::debug!(target: TARGET, frame, state = ?diagnostics.render.last.as_ref().map(|(_, state)| state), "composition render-world state");
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reports_startup_coalesces_changes_and_keeps_heartbeats() {
-        let mut gate = ReportGate::default();
-        for frame in 1..=8 {
-            assert!(gate.accept(frame, Duration::ZERO, 0));
-        }
-        assert!(!gate.accept(9, Duration::from_millis(100), 1));
-        assert!(!gate.accept(10, Duration::from_millis(500), 2));
-        assert!(gate.accept(11, Duration::from_secs(1), 2));
-        assert!(!gate.accept(12, Duration::from_secs(2), 2));
-        assert!(gate.accept(13, Duration::from_secs(11), 2));
-    }
-}

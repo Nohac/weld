@@ -13,4 +13,3 @@ weld-window.workspace = true
 
 [dev-dependencies]
 weld-input = { workspace = true, features = ["bevy"] }
-weld-app = { workspace = true, features = ["test-support"] }

@@ -6,7 +6,6 @@ publish.workspace = true
 
 [features]
 serde = ["dep:serde", "cursor-icon/serde"]
-test-support = []
 
 [dependencies]
 anyhow.workspace = true

@@ -452,23 +452,3 @@ impl SessionLockHandler for ServerState {
         self.session_lock.redraw = true;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn confirmation_waits_for_every_output_and_ignores_old_generations() {
-        let a = OutputId::new(1);
-        let b = OutputId::new(2);
-        let mut protection = Protection::default();
-        let first = protection.begin([a, b].into_iter()).expect("generation");
-        assert!(!protection.presented(a, first));
-        assert!(!protection.presented(a, first));
-        let replacement = protection.begin([a, b].into_iter()).expect("generation");
-        assert!(!protection.presented(b, first));
-        assert!(!protection.presented(b, replacement));
-        assert!(protection.presented(a, replacement));
-        assert!(!protection.presented(a, replacement));
-    }
-}

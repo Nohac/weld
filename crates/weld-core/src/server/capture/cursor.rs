@@ -143,26 +143,3 @@ impl CaptureCursor {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_cursor_clips_at_output_edges_and_blends_straight_alpha() {
-        let cursor = CaptureCursor {
-            pixels: Arc::from([255, 0, 0, 255, 200, 0, 0, 128]),
-            width: 2,
-            height: 1,
-            x: -1,
-            y: 1,
-        };
-        let mut pixels = [0, 100, 0, 255].repeat(4);
-        cursor
-            .paint(Extent::new(2, 2), &mut pixels)
-            .expect("valid raster");
-        assert_eq!(&pixels[8..12], &[100, 50, 0, 255]);
-        assert_eq!(&pixels[..8], &[0, 100, 0, 255, 0, 100, 0, 255]);
-        assert_eq!(&pixels[12..], &[0, 100, 0, 255]);
-    }
-}

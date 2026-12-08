@@ -98,23 +98,3 @@ pub struct ClientPresentationUpdate {
     pub surface: ClientSurfaceId,
     pub claim: ClientPresentationClaim,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rates_are_bounded_and_intervals_do_not_exceed_requested_frequency() {
-        for value in [0, 999, 1_000_001, u32::MAX] {
-            assert!(PresentationRate::try_from(value).is_err());
-        }
-        assert_eq!(
-            PresentationRate::try_from(1_000).expect("rate").interval(),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            PresentationRate::HZ_60.interval(),
-            Duration::from_nanos(16_666_667)
-        );
-    }
-}

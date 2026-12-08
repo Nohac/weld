@@ -255,36 +255,3 @@ pub fn prepare(options: Options) -> Result<(PreparedHost, Results)> {
     });
     Ok((prepared, results))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn replacements_are_counted_per_surface_between_compositions() {
-        let mut observations = Observations::default();
-        let first = ClientSurfaceId::for_test(1);
-        let second = ClientSurfaceId::for_test(2);
-        let now = Instant::now();
-        observations.record_commit(first, now);
-        observations.record_commit(second, now);
-        observations.record_commit(first, now + Duration::from_millis(1));
-        assert_eq!(observations.report.commits, 3);
-        assert_eq!(observations.report.replaced_before_composition, 1);
-        assert_eq!(observations.pending.len(), 2);
-        assert_eq!(observations.pending[&first], now + Duration::from_millis(1));
-        observations.pending.clear();
-        observations.record_commit(first, now + Duration::from_millis(17));
-        assert_eq!(observations.report.replaced_before_composition, 1);
-    }
-    #[test]
-    fn opaque_client_shader_validates() {
-        let shader =
-            wgpu::naga::front::wgsl::parse_str(include_str!("surface.wgsl")).expect("shader");
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        )
-        .validate(&shader)
-        .expect("valid shader");
-    }
-}

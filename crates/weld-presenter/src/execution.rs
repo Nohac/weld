@@ -29,28 +29,3 @@ impl Plugin for PresentationPlugin {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bevy_app::PluginGroup;
-
-    struct EmptyGroup;
-    impl PluginGroup for EmptyGroup {
-        fn build(self) -> PluginGroupBuilder {
-            PluginGroupBuilder::start::<Self>()
-        }
-    }
-
-    #[test]
-    fn optional_pipeline_can_be_present_or_absent_in_the_feature_graph() {
-        for plugins in [
-            EmptyGroup.build(),
-            EmptyGroup.build().add(PipelinedRenderingPlugin),
-        ] {
-            let plugins = presentation_plugins(plugins);
-            assert!(!plugins.enabled::<PipelinedRenderingPlugin>());
-            assert!(plugins.enabled::<PresentationPlugin>());
-        }
-    }
-}

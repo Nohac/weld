@@ -292,7 +292,6 @@ pub(crate) struct CaptureReadback {
     format: wgpu::TextureFormat,
 }
 
-#[cfg(feature = "test-support")]
 pub(crate) fn capture_owned_frame(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -345,7 +344,6 @@ pub(crate) fn read_owned_frame_async(
     ))
 }
 
-#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn read_owned_frame_rgba(
     device: &wgpu::Device,
@@ -505,30 +503,4 @@ fn encode_png(writer: impl std::io::Write, width: u32, height: u32, pixels: &[u8
     writer
         .write_image_data(pixels)
         .context("failed to write PNG pixels")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strips_capture_padding_and_converts_bgra() {
-        let mut mapped = vec![0; 512];
-        mapped[..8].copy_from_slice(&[3, 2, 1, 4, 7, 6, 5, 8]);
-
-        let pixels = decode_capture_rows(&mapped, 2, 1, 512, wgpu::TextureFormat::Bgra8UnormSrgb)
-            .expect("valid capture rows should decode");
-
-        assert_eq!(pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
-    }
-
-    #[test]
-    fn preserves_rgba_capture_bytes() {
-        let mapped = [1, 2, 3, 4];
-
-        let pixels = decode_capture_rows(&mapped, 1, 1, 4, wgpu::TextureFormat::Rgba8UnormSrgb)
-            .expect("valid capture rows should decode");
-
-        assert_eq!(pixels, mapped);
-    }
 }

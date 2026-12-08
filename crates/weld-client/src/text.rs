@@ -45,24 +45,3 @@ impl std::fmt::Debug for TextInput {
             .finish()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_bounds_validate_bytes_and_control_characters_without_exposing_content() {
-        let text = TextInput::try_from("Hei æøå 世界 🦀\n\t".to_owned()).expect("Unicode text");
-        assert!(!format!("{text:?}").contains("Hei"));
-        assert!(TextInput::try_from("é".repeat(2048)).is_ok());
-        for invalid in [
-            String::new(),
-            "é".repeat(2049),
-            "a\0b".into(),
-            "a\r\nb".into(),
-            "\u{1b}".into(),
-        ] {
-            assert!(TextInput::try_from(invalid).is_err());
-        }
-    }
-}

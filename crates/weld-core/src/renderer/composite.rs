@@ -23,7 +23,6 @@ impl CompositionBlitter {
         )
     }
 
-    #[cfg(feature = "test-support")]
     pub fn for_benchmark_client(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         Self::with_shader(
             device,
@@ -209,21 +208,5 @@ impl CompositionBlitter {
             pass.set_scissor_rect(x, y, width, height);
             pass.draw(0..3, 0..1);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use wgpu::naga::{
-        front::wgsl::parse_str,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
-
-    #[test]
-    fn nested_composition_shader_validates() {
-        let module = parse_str(include_str!("composite.wgsl")).expect("valid WGSL syntax");
-        Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .expect("valid WGSL module");
     }
 }

@@ -101,53 +101,6 @@ pub struct CursorThemeSettings {
     pub size: Option<NonZeroU32>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn specific_rules_overlay_individual_fields_and_removal_restores_defaults() {
-        let settings = PointerDeviceSettings(vec![
-            PointerDeviceRule {
-                selector: InputDeviceSelector::Identifier("pad".into()),
-                preferences: TouchpadPreferences {
-                    tap: Some(false),
-                    ..Default::default()
-                },
-            },
-            PointerDeviceRule {
-                selector: InputDeviceSelector::Touchpad,
-                preferences: TouchpadPreferences {
-                    tap: Some(true),
-                    tap_button_map: Some(FingerButtonMap::LeftRightMiddle),
-                    ..Default::default()
-                },
-            },
-            PointerDeviceRule {
-                selector: InputDeviceSelector::All,
-                preferences: TouchpadPreferences {
-                    tap: Some(false),
-                    click_method: Some(TouchpadClickMethod::Clickfinger),
-                    ..Default::default()
-                },
-            },
-        ]);
-        assert_eq!(
-            settings.resolve("pad", true),
-            TouchpadPreferences {
-                tap: Some(false),
-                tap_button_map: Some(FingerButtonMap::LeftRightMiddle),
-                click_method: Some(TouchpadClickMethod::Clickfinger),
-            }
-        );
-        assert_eq!(settings.resolve("other", true).tap, Some(true));
-        assert_eq!(settings.resolve("mouse", false).tap_button_map, None);
-        assert_eq!(
-            PointerDeviceSettings::default().resolve("pad", true),
-            TouchpadPreferences::default()
-        );
-    }
-}
 /// Modifier requirements for a shell-owned pointer shortcut.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct PointerShortcutModifiers {

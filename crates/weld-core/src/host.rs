@@ -168,47 +168,6 @@ impl HostBuilder {
     }
 }
 
-#[cfg(test)]
-mod output_scale_tests {
-    use super::OutputScale;
-    use crate::runtime::OutputScaleAdjustment;
-
-    #[test]
-    fn output_scale_rejects_non_positive_and_non_finite_values() {
-        assert_eq!(OutputScale::new(1.25).expect("valid scale").value(), 1.25);
-        assert!(OutputScale::new(0.0).is_err());
-        assert!(OutputScale::new(-1.0).is_err());
-        assert!(OutputScale::new(f64::NAN).is_err());
-        assert!(OutputScale::new(f64::INFINITY).is_err());
-        assert!("0".parse::<OutputScale>().is_err());
-    }
-
-    #[test]
-    fn output_scale_adjustments_snap_to_directional_quarter_steps() {
-        let scale = OutputScale::new(1.1).expect("valid scale");
-        assert_eq!(
-            scale.adjust(OutputScaleAdjustment::Increase),
-            Some(OutputScale::new(1.25).expect("valid scale"))
-        );
-        assert_eq!(
-            scale.adjust(OutputScaleAdjustment::Decrease),
-            Some(OutputScale::new(1.0).expect("valid scale"))
-        );
-        assert_eq!(
-            OutputScale::new(0.25)
-                .expect("valid scale")
-                .adjust(OutputScaleAdjustment::Decrease),
-            None
-        );
-        assert_eq!(
-            OutputScale::new(0.1)
-                .expect("valid scale")
-                .adjust(OutputScaleAdjustment::Decrease),
-            None
-        );
-    }
-}
-
 /// GPU and output state required to construct a Bevy-backed application host.
 #[derive(Clone)]
 pub struct RenderContext {

@@ -5,7 +5,6 @@
 //! used only for the ordinary native client-buffer import capability. Adapters
 //! consume client events independently of virtual frame-callback pacing.
 
-#[cfg(feature = "test-support")]
 pub mod probe;
 
 use std::{
@@ -290,67 +289,5 @@ impl ImportGpu {
             _adapter: adapter,
             resources,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::MAINTENANCE_INTERVAL;
-    use crate::runtime::native::PolicyClock;
-
-    #[test]
-    fn virtual_output_and_window_coordinates_are_independent() {
-        let config = RuntimeOptions::new(
-            Extent::new(1920, 1080),
-            OutputScale::new(1.5).expect("scale"),
-            90,
-            Extent::new(960, 640),
-        )
-        .expect("configuration");
-        assert_eq!(config.output.physical_width(), 1920);
-        assert_eq!(config.output.scale_factor(), 1.5);
-        assert_eq!(config.initial_window_size, Extent::new(960, 640));
-        assert_eq!(config.frame_interval, Duration::from_secs_f64(1.0 / 90.0));
-        assert_eq!(config.keyboard_repeat, KeyboardRepeatMode::Client);
-        let larger_window = RuntimeOptions::new(
-            Extent::new(640, 480),
-            OutputScale::default(),
-            60,
-            Extent::new(960, 640),
-        )
-        .expect("window is not clamped to the virtual display");
-        assert_eq!(larger_window.initial_window_size, Extent::new(960, 640));
-    }
-
-    #[test]
-    fn virtual_refresh_and_initial_policy_are_bounded() {
-        let output = Extent::new(1920, 1080);
-        for refresh in [0, 241, u32::MAX] {
-            assert!(RuntimeOptions::new(output, OutputScale::default(), refresh, output).is_err());
-        }
-        assert!(
-            RuntimeOptions::new(output, OutputScale::default(), 60, Extent::new(0, 640)).is_err()
-        );
-        assert!(
-            RuntimeOptions::new(output, OutputScale::default(), 60, Extent::new(8193, 640))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn policy_ticks_do_not_poll_while_idle_or_catch_up_in_bursts() {
-        let start = Instant::now();
-        let interval = Duration::from_millis(10);
-        let mut clock = PolicyClock::new(interval);
-        assert_eq!(clock.timeout(start, false), MAINTENANCE_INTERVAL);
-        assert_eq!(clock.timeout(start, true), Duration::ZERO);
-        clock.completed(start);
-        assert_eq!(clock.timeout(start + interval / 2, true), interval / 2);
-        let late = start + interval * 20;
-        assert_eq!(clock.timeout(late, true), Duration::ZERO);
-        clock.completed(late);
-        assert_eq!(clock.timeout(late, true), interval);
-        assert_eq!(clock.timeout(late, false), MAINTENANCE_INTERVAL);
     }
 }

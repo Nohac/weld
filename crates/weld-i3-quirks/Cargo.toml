@@ -20,4 +20,3 @@ weldwm-config.workspace = true
 weld-sway-config.workspace = true
 weld-client.workspace = true
 indoc.workspace = true
-weld-app = { workspace = true, features = ["test-support"] }

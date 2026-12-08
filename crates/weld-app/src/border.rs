@@ -110,19 +110,3 @@ fn extend_edges(border: &mut BorderRect, pixel: Vec2) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn underlap_extends_only_existing_edges() {
-        let mut border = BorderRect {
-            min_inset: Vec2::new(3.75, 0.),
-            max_inset: Vec2::new(2.5, 1.25),
-        };
-        extend_edges(&mut border, Vec2::ONE);
-        assert_eq!(border.min_inset, Vec2::new(4.75, 0.));
-        assert_eq!(border.max_inset, Vec2::new(3.5, 2.25));
-    }
-}

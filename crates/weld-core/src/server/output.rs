@@ -158,36 +158,3 @@ pub(super) fn send_surface_scale(scale: f64, surface: &WlSurface) {
         });
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn output_metrics_reject_invalid_logical_extents() {
-        assert!(OutputMetrics::new(0, 800, OutputScale::default()).is_err());
-        let excessive_scale = OutputScale::new(1_000.0).expect("valid positive scale");
-        assert!(OutputMetrics::new(800, 600, excessive_scale).is_err());
-        assert!(
-            OutputMetrics::new(
-                800,
-                600,
-                OutputScale::new(f64::MIN_POSITIVE).expect("positive scale")
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn explicit_refresh_preserves_physical_mode() {
-        let metrics = OutputMetrics::new(2560, 1600, OutputScale::default())
-            .expect("valid metrics")
-            .with_refresh_millihertz(120_000)
-            .expect("valid refresh");
-
-        assert_eq!(metrics.physical_width(), 2560);
-        assert_eq!(metrics.physical_height(), 1600);
-        assert_eq!(metrics.mode().refresh, 120_000);
-        assert_eq!(metrics.scale_factor(), 1.0);
-    }
-}

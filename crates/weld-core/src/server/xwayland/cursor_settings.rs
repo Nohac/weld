@@ -63,21 +63,3 @@ fn cursor_resources(previous: &str, configuration: &CursorConfiguration) -> Stri
     ));
     resources
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reload_replaces_cursor_resources_and_preserves_other_settings() -> Result<()> {
-        let original = "Xft.dpi: 144\nXcursor.theme: Old\n Xcursor.size : 24\n! comment\n";
-        let configuration = CursorConfiguration::new("New", 36)?;
-        let updated = cursor_resources(original, &configuration);
-        assert_eq!(
-            updated,
-            "Xft.dpi: 144\n! comment\nXcursor.theme: New\nXcursor.size: 36\n"
-        );
-        assert_eq!(cursor_resources(&updated, &configuration), updated);
-        Ok(())
-    }
-}

@@ -10,5 +10,3 @@ tracing.workspace = true
 weld-app.workspace = true
 weld-window.workspace = true
 
-[dev-dependencies]
-weld-app = { workspace = true, features = ["test-support"] }

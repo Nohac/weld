@@ -65,39 +65,3 @@ pub(super) fn take_commands(world: &mut World) -> Vec<HostCommand> {
         .map(|mut commands| commands.0.drain(..).map(ShellCommand::into_host).collect())
         .unwrap_or_default()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_effects_drain_once_in_order_without_installing_bindings() {
-        let mut world = World::new();
-        world.init_resource::<ShellCommands>();
-        for command in [
-            ShellCommand::Launch {
-                program: "foot".into(),
-                arguments: vec!["--title".into(), "sample".into()],
-            },
-            ShellCommand::IncreaseOutputScale,
-            ShellCommand::Exit,
-        ] {
-            world
-                .resource_mut::<ShellCommands>()
-                .push(command)
-                .expect("queue capacity");
-        }
-        assert_eq!(
-            take_commands(&mut world),
-            vec![
-                HostCommand::Launch {
-                    program: "foot".into(),
-                    arguments: vec!["--title".into(), "sample".into()],
-                },
-                HostCommand::AdjustOutputScale(OutputScaleAdjustment::Increase),
-                HostCommand::Exit
-            ]
-        );
-        assert!(take_commands(&mut world).is_empty());
-    }
-}

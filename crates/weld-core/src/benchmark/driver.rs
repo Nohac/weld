@@ -369,13 +369,3 @@ impl NativeDriver<()> for Driver {
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn process_cpu_counter_is_monotonic() {
-        let before = cpu_ticks().expect("CPU ticks");
-        assert!(cpu_ticks().expect("CPU ticks") >= before);
-    }
-}

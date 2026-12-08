@@ -395,27 +395,3 @@ fn apply_surface_bindings(
     }
     all_ready
 }
-
-#[cfg(all(test, feature = "test-support"))]
-pub(super) mod tests {
-    use super::*;
-    use bevy::render::{
-        RenderApp,
-        render_resource::{BindGroupId, BufferId},
-    };
-
-    pub(crate) fn cache_allocations(app: &App) -> (HashSet<BindGroupId>, HashSet<BufferId>) {
-        let cache = app
-            .sub_app(RenderApp)
-            .world()
-            .resource::<SurfaceBindingCache>();
-        (
-            cache.bindings.values().map(BindGroup::id).collect(),
-            cache
-                .parameters
-                .values()
-                .filter_map(|uniform| uniform.buffer().map(|buffer| buffer.id()))
-                .collect(),
-        )
-    }
-}

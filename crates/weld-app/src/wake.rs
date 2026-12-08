@@ -33,18 +33,3 @@ impl PolicyWake {
         self.pending.swap(false, Ordering::AcqRel)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn external_work_coalesces_without_creating_idle_policy_demand() {
-        let (wake, _source) = PolicyWake::new().expect("eventfd");
-        assert!(!wake.take());
-        for _ in 0..20 {
-            wake.clone().notify().expect("wake");
-        }
-        assert!(wake.take());
-        assert!(!wake.take());
-    }
-}

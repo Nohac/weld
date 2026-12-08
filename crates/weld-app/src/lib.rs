@@ -2,7 +2,6 @@
 
 pub(crate) const PROFILE_TARGET: &str = "weld_profile";
 
-#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod benchmark;
 pub mod border;
@@ -40,17 +39,8 @@ pub mod surface {
         register_client_source,
     };
 
-    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub use crate::surface_impl::{
-        HostSurfaceEvent, HostSurfaceEventKind, SurfaceBufferContent, SurfaceBufferUpdate,
-        SurfaceContentView, SurfaceImageEncoding, SurfaceInputNode, SurfaceInputPlacement,
-        SurfaceInputRect, SurfaceLayerPlacement, SurfacePlugin, SurfaceRenderImage,
-        SurfaceTreeSnapshot, SurfaceWindowGeometry, enqueue_surface_event, take_surface_actions,
-    };
-
-    #[cfg(not(feature = "test-support"))]
-    pub(crate) use crate::surface_impl::{
         HostSurfaceEvent, HostSurfaceEventKind, SurfaceBufferContent, SurfaceBufferUpdate,
         SurfaceContentView, SurfaceImageEncoding, SurfaceInputNode, SurfaceInputPlacement,
         SurfaceInputRect, SurfaceLayerPlacement, SurfacePlugin, SurfaceRenderImage,

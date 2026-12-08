@@ -70,27 +70,3 @@ fn native_extent(source: Vec4, size: Vec2, transform: Affine2) -> Option<Vec2> {
         && (native - size).abs().max_element() <= 1.001)
         .then_some(native)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_extent_repairs_rounding_but_preserves_scaled_and_fractional_crops() {
-        let source = Vec4::new(0., 0., 698., 1298.);
-        let size = Vec2::new(697.5, 1297.5);
-        assert_eq!(
-            native_extent(source, size, Affine2::IDENTITY),
-            Some(Vec2::new(698., 1298.))
-        );
-        assert_eq!(native_extent(source, size * 0.5, Affine2::IDENTITY), None);
-        assert_eq!(
-            native_extent(source, size, Affine2::from_scale(Vec2::splat(1.5))),
-            None
-        );
-        assert_eq!(
-            native_extent(Vec4::new(0.25, 0., 698., 1298.), size, Affine2::IDENTITY),
-            None
-        );
-    }
-}

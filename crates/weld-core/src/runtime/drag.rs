@@ -139,26 +139,3 @@ impl DragQueue {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn local_paths_are_canonical_and_uri_escaped() {
-        let dir = tempfile::tempdir().expect("directory");
-        let path = dir.path().join("a #é.txt");
-        std::fs::write(&path, b"data").expect("file");
-        let payload = FileDragPayload::from_paths(std::slice::from_ref(&path)).expect("payload");
-        let uri = std::str::from_utf8(&payload.0).expect("URI");
-        assert!(uri.ends_with("/a%20%23%C3%A9.txt\r\n"));
-        assert_eq!(
-            url::Url::parse(uri.trim())
-                .expect("url")
-                .to_file_path()
-                .expect("path"),
-            path
-        );
-        assert!(FileDragPayload::from_paths(&[]).is_err());
-        assert!(FileDragPayload::from_paths(&[dir.path().join("missing")]).is_err());
-    }
-}

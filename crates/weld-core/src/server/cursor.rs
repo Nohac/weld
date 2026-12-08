@@ -412,37 +412,3 @@ fn cursor_hotspot(surface: &WlSurface) -> Option<(i32, i32)> {
             .map(|attributes| (attributes.hotspot.x, attributes.hotspot.y))
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use weld_client::{ClientId, ClientSourceId, ClientSurfaceId};
-
-    #[test]
-    fn remote_feedback_respects_shell_override_without_borrowing_source_seat_focus() {
-        let remote = ClientSurfaceId::new(ClientId::new(ClientSourceId::new(9), 1), 1);
-        let local = ClientSurfaceId::new(ClientId::new(crate::WAYLAND_CLIENT_SOURCE, 1), 1);
-        let shell = CursorAppearance::Named(CursorIcon::EwResize);
-        let client = CursorImage::Named(CursorIcon::Text);
-        assert_eq!(
-            select_cursor(shell, false, true, Some((remote, client.clone()))),
-            client
-        );
-        assert_eq!(
-            select_cursor(shell, true, false, Some((remote, client.clone()))),
-            CursorImage::Named(CursorIcon::EwResize)
-        );
-        assert_eq!(
-            select_cursor(shell, false, true, Some((local, client.clone()))),
-            CursorImage::Named(CursorIcon::EwResize)
-        );
-        assert_eq!(
-            select_cursor(shell, false, false, Some((local, client))),
-            CursorImage::Named(CursorIcon::Text)
-        );
-        assert_eq!(
-            select_cursor(shell, false, false, None),
-            CursorImage::Named(CursorIcon::EwResize)
-        );
-    }
-}

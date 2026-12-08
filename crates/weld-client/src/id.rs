@@ -106,7 +106,6 @@ impl ClientSurfaceId {
     }
 
     /// Constructs a deterministic identity for policy tests without an adapter.
-    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub const fn for_test(local: u64) -> Self {
         Self::new(ClientId::new(ClientSourceId::new(0), 0), local)

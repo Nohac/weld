@@ -17,7 +17,6 @@ weld-tile-config = { workspace = true, features = ["ecs"] }
 
 weld-window-config = { workspace = true, features = ["ecs"] }
 
-weld-app = { workspace = true, features = ["test-support"] }
 weld-client.workspace = true
 weld-float.workspace = true
 weld-tile.workspace = true

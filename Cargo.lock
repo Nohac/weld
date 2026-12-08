@@ -9570,7 +9570,6 @@ dependencies = [
  "leafwing-input-manager",
  "pollster",
  "tracing",
- "weld-app",
  "weld-client",
  "weld-core",
  "weld-diagnostics",
@@ -10135,7 +10134,6 @@ dependencies = [
  "tracing",
  "weld-app",
  "weld-client",
- "weld-core",
  "weld-input",
  "weld-window-config",
 ]

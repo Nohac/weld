@@ -1,5 +1,3 @@
-#![cfg(feature = "test-support")]
-
 use bevy::{
     app::Update,
     color::Color,

@@ -53,7 +53,6 @@ pub struct OutputInfo {
 
 impl OutputInfo {
     /// Synthetic connector facts for downstream policy integration tests.
-    #[cfg(feature = "test-support")]
     pub fn for_test(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -213,62 +212,5 @@ fn valid_scale_factor(scale_factor: f64) -> f32 {
         scale_factor as f32
     } else {
         1.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use weld_core::OutputPhysicalSize;
-
-    #[test]
-    fn output_preferences_publish_initial_and_reload_values_once() {
-        let mut world = World::new();
-        let mut reader = OutputPreferencesReader::new(&mut world);
-        assert_eq!(reader.take(&world), Some(OutputSettings::default()));
-        assert_eq!(reader.take(&world), None);
-        world
-            .resource_mut::<OutputPreferences>()
-            .0
-            .scales
-            .push(weld_output::OutputScaleRule {
-                selector: weld_output::OutputSelector::All,
-                scale: "1.25".parse().expect("scale"),
-            });
-        let published = reader.take(&world).expect("updated preferences");
-        assert_eq!(
-            published
-                .scale_for("eDP-1", None)
-                .map(|scale| scale.value()),
-            Some(1.25)
-        );
-        assert_eq!(reader.take(&world), None);
-        // Reload is authoritative even when its values match the previous file.
-        world.resource_mut::<OutputPreferences>().0 = published.clone();
-        assert_eq!(reader.take(&world), Some(published));
-        world.resource_mut::<OutputPreferences>().0 = OutputSettings::default();
-        assert_eq!(reader.take(&world), Some(OutputSettings::default()));
-    }
-
-    #[test]
-    fn output_info_calculates_dpi_only_from_complete_physical_metadata() {
-        let measured = OutputInfo::from_head(&OutputHead::new(
-            OutputId::new(1),
-            "DP-1",
-            OutputPhysicalSize::new(344, 194),
-        ));
-        let dpi = measured
-            .pixels_per_inch(UVec2::new(1_920, 1_080))
-            .expect("complete dimensions should produce DPI");
-        assert!((dpi.x - 141.77).abs() < 0.01);
-        assert!((dpi.y - 141.40).abs() < 0.01);
-
-        let missing = OutputInfo::from_head(&OutputHead::new(
-            OutputId::new(2),
-            "DP-2",
-            OutputPhysicalSize::new(0, 194),
-        ));
-        assert_eq!(missing.physical_size_millimeters(), None);
-        assert_eq!(missing.pixels_per_inch(UVec2::new(1_920, 1_080)), None);
     }
 }

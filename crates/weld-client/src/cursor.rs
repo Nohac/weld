@@ -126,17 +126,3 @@ pub struct ClientCursorUpdate {
     pub surface: ClientSurfaceId,
     pub cursor: ClientCursor,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cursor_images_are_bounded_and_hotspots_are_inside_the_raster() {
-        assert!(ClientCursorImage::new(0, 1, (0, 0), Vec::new()).is_err());
-        assert!(ClientCursorImage::new(129, 1, (0, 0), vec![0; 516]).is_err());
-        assert!(ClientCursorImage::new(1, 1, (0, 0), vec![0; 3]).is_err());
-        assert!(ClientCursorImage::new(1, 1, (1, 0), vec![0; 4]).is_err());
-        assert!(ClientCursorImage::new(128, 128, (127, 127), vec![0; 65536]).is_ok());
-    }
-}

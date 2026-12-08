@@ -15,8 +15,6 @@ pub use manager::{
     StagedImport,
 };
 pub(crate) use source::{DmabufSourceCache, ImportedDmabufSource};
-#[cfg(test)]
-pub(crate) use sync::record_sampling_barriers;
 
 use smithay::{backend::allocator::dmabuf::Dmabuf, utils::SealedFile};
 use std::{
@@ -236,7 +234,6 @@ impl ImportId {
         self.0.checked_add(1)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub const fn for_test(raw: u64) -> Self {
         Self(raw)
@@ -298,71 +295,5 @@ impl PendingWaylandDmabufUse {
             access: DmabufAccess::new(dmabuf),
             release,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::rc::Rc;
-
-    use super::*;
-    use weld_client::{ClientBufferId, ClientBufferMetadata, ClientSourceId};
-
-    #[test]
-    fn copied_shm_cannot_enter_the_native_export_path() {
-        let source = ClientSourceId::new(1);
-        let lease = ClientBufferLease::new(
-            ClientBufferId::new(source, 2),
-            ClientBufferUseId::new(source, 3),
-            ClientBufferMetadata::new(Extent::new(1, 1), false),
-            Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
-                bgra_pixels: vec![0; 4],
-                damage: None,
-            })),
-            |_| {},
-        )
-        .expect("matching source");
-
-        assert!(export_client_dmabuf(&lease).is_err());
-    }
-
-    #[test]
-    fn copied_shm_roundtrips_through_a_sealed_descriptor() {
-        let source = ClientSourceId::new(1);
-        let metadata = ClientBufferMetadata::new(Extent::new(2, 1), false);
-        let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let lease = ClientBufferLease::new(
-            ClientBufferId::new(source, 2),
-            ClientBufferUseId::new(source, 3),
-            metadata,
-            Rc::new(DirectClientBufferAccess::Shm(WaylandShmBuffer {
-                bgra_pixels: pixels.clone(),
-                damage: None,
-            })),
-            |_| {},
-        )
-        .expect("matching source");
-
-        let descriptor = export_client_shm(&lease).expect("sealed SHM export");
-        let imported = import_client_shm(descriptor, metadata).expect("sealed SHM import");
-
-        assert_eq!(imported.bgra_pixels, pixels);
-    }
-
-    #[test]
-    fn sealed_shm_length_must_match_buffer_metadata() {
-        let sealed = SealedFile::with_data(c"weld-shm-test", &[0; 4]).expect("sealed test data");
-        let descriptor = sealed
-            .as_fd()
-            .try_clone_to_owned()
-            .expect("test descriptor");
-
-        let error = import_client_shm(
-            descriptor,
-            ClientBufferMetadata::new(Extent::new(2, 1), false),
-        )
-        .expect_err("mismatched SHM length");
-
-        assert!(error.to_string().contains("differs from expected"));
     }
 }

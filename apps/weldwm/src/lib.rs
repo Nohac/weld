@@ -11,7 +11,6 @@ mod overlay;
 mod remote_control;
 mod telemetry;
 
-#[cfg(feature = "test-support")]
 pub mod benchmark;
 
 use anyhow::{Context, Result};

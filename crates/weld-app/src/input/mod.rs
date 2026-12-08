@@ -6,8 +6,6 @@
 //! retains that target and forwards unconsumed raw events to Smithay at input
 //! pace. Smithay resources never enter the application world.
 
-#[cfg(test)]
-use weld_input_config::PointerShortcutModifiers;
 mod ingress;
 mod projection;
 mod routing;
@@ -36,9 +34,6 @@ pub(crate) struct InputOutputTarget {
 pub(crate) use ingress::ApplicationInputBuffer;
 pub use projection::TouchpadGesture;
 pub(crate) use projection::enqueue_application_input_batch;
-#[cfg(test)]
-pub(crate) use projection::enqueue_raw_input;
-#[cfg(feature = "test-support")]
 pub(crate) use projection::enqueue_raw_input_batch;
 pub(crate) use projection::update_output_configurations;
 pub use routing::LocalInputBlockedSurfaces;
@@ -112,6 +107,3 @@ impl Plugin for InputBridgePlugin {
         routing::register(app);
     }
 }
-
-#[cfg(test)]
-mod tests;

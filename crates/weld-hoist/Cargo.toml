@@ -15,7 +15,6 @@ weld-hoist-ui.workspace = true
 weld-window.workspace = true
 
 [dev-dependencies]
-weld-app = { workspace = true, features = ["test-support"] }
 weld-float.workspace = true
 weld-ssd.workspace = true
 weld-window-ui.workspace = true

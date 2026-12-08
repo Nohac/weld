@@ -13,4 +13,3 @@ weld-window.workspace = true
 
 [dev-dependencies]
 weld-client.workspace = true
-weld-app = { workspace = true, features = ["test-support"] }
