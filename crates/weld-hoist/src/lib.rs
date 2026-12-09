@@ -64,6 +64,7 @@ enum ReclaimTarget {
     },
     Remote {
         after_revision: u64,
+        initial_size: Option<UVec2>,
     },
 }
 

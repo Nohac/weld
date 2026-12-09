@@ -9,7 +9,7 @@ use bevy::{
         query::With,
         system::{Commands, Local, ParamSet, Query, Res, ResMut, SystemParam},
     },
-    math::Vec2,
+    math::{UVec2, Vec2},
     window::RequestRedraw,
 };
 use weld_app::{
@@ -619,6 +619,10 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
         let target_size = rounded_client_size((source_geometry.size - insets).max(Vec2::ONE));
         if !endpoint.has_local_receiver() {
             let after_revision = params.revisions.revision(session.surface);
+            let initial_size = source_mapping
+                .ok()
+                .flatten()
+                .map(|mapped| rounded_client_size(mapped.logical_size));
             // Release the remote endpoint immediately so the remote client can switch
             // applications without waiting on host-side window resizing, and so the host
             // resets preferred scale and presentation ownership right away.
@@ -649,7 +653,10 @@ pub(super) fn maintain_sessions(mut params: MaintainParams) {
                 session.state = SessionState::Reclaiming {
                     scope: ReclaimScope::Family,
                     target_size,
-                    target: ReclaimTarget::Remote { after_revision },
+                    target: ReclaimTarget::Remote {
+                        after_revision,
+                        initial_size,
+                    },
                     deadline: Instant::now() + RECLAIM_CONFIGURE_TIMEOUT,
                 };
             } else {
@@ -701,6 +708,7 @@ pub(super) struct CompleteScratch {
 pub(super) fn complete_reclaims(
     mut sessions: Query<(Entity, &mut HoistSession)>,
     receivers: Query<&ClientResizeState, With<LoopbackReceiver>>,
+    clients: Query<&MappedSurface>,
     revisions: Res<SurfaceCommitRevisions>,
     endpoints: Res<HoistEndpointRegistry>,
     mut adapter_commands: ResMut<ClientAdapterCommandQueue>,
@@ -722,8 +730,19 @@ pub(super) fn complete_reclaims(
             continue;
         };
         let ready = match &mut target {
-            ReclaimTarget::Remote { after_revision } => {
-                revisions.revision(session.surface) > *after_revision || now >= deadline
+            ReclaimTarget::Remote {
+                after_revision,
+                initial_size,
+            } => {
+                now >= deadline
+                    || (revisions.revision(session.surface) > *after_revision
+                        && clients.get(session.source_client).ok().is_none_or(|mapped| {
+                            remote_resize_settled(
+                                *initial_size,
+                                rounded_client_size(mapped.logical_size),
+                                target_size,
+                            )
+                        }))
             }
             ReclaimTarget::Local {
                 resize_required,
@@ -834,4 +853,27 @@ fn restore_source(
         commands.entity(receiver).despawn();
     }
     commands.entity(session_entity).despawn();
+}
+
+/// Whether a commit during remote reclaim reflects the host resize rather than
+/// an in-flight remote-sized or scale-only commit. Accepts exact matches and
+/// step-sized clients (e.g. terminals snapping to character cells).
+fn remote_resize_settled(initial: Option<UVec2>, committed: UVec2, target: UVec2) -> bool {
+    if committed == target {
+        return true;
+    }
+    let Some(initial) = initial else {
+        return true;
+    };
+    if initial == target {
+        return true;
+    }
+    if committed == initial {
+        return false;
+    }
+    let dx = initial.x.abs_diff(target.x);
+    let dy = initial.y.abs_diff(target.y);
+    let x_ok = dx <= 32 || committed.x.abs_diff(target.x) * 2 <= dx;
+    let y_ok = dy <= 32 || committed.y.abs_diff(target.y) * 2 <= dy;
+    x_ok && y_ok
 }

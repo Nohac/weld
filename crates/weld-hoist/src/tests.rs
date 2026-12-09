@@ -590,6 +590,12 @@ fn remote_reclaim_unmaps_immediately_paces_visible_resize_and_restores_hidden_im
         .get::<crate::HoistedWindow>(visible_window)
         .expect("hoisted")
         .session();
+    // Simulate the remote device having resized the window to a phone viewport while hoisted.
+    app.world_mut()
+        .entity_mut(visible_client)
+        .get_mut::<weld_app::surface::MappedSurface>()
+        .expect("mapped surface")
+        .logical_size = bevy::math::Vec2::new(412.0, 915.0);
     let _ = take_surface_actions(app.world_mut());
 
     app.world_mut().write_message(ReclaimHoist { session });
@@ -616,7 +622,29 @@ fn remote_reclaim_unmaps_immediately_paces_visible_resize_and_restores_hidden_im
         "visible reclaiming surface must receive presentation pacing to redraw"
     );
 
-    // Simulate client committing its resized host buffer.
+    // An in-flight phone-sized commit (e.g. from scale reset or blinking cursor) must NOT
+    // remove the placeholder before the client renders at the host tile size.
+    app.world_mut()
+        .resource_mut::<SurfaceCommitRevisions>()
+        .record_commit(visible_surface);
+    app.update();
+    app.update();
+    assert!(
+        app.world().get::<HoistPlaceholder>(visible_window).is_some(),
+        "stale phone-sized commit must not reveal the window before host resize"
+    );
+
+    // Simulate client committing its resized (e.g. terminal cell-snapped) host buffer.
+    let target_size = app
+        .world()
+        .get::<weld_window::WindowGeometry>(visible_window)
+        .expect("window geometry")
+        .size;
+    app.world_mut()
+        .entity_mut(visible_client)
+        .get_mut::<weld_app::surface::MappedSurface>()
+        .expect("mapped surface")
+        .logical_size = (target_size - bevy::math::Vec2::new(4.0, 8.0)).max(bevy::math::Vec2::ONE);
     app.world_mut()
         .resource_mut::<SurfaceCommitRevisions>()
         .record_commit(visible_surface);
