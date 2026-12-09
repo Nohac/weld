@@ -835,7 +835,8 @@ impl SourceRelayAdapter {
         if !self.check_access() || !self.mappings.contains_key(&source) {
             return;
         }
-        if self.presentations.insert(source, claim) == Some(claim) {
+        let previous = self.presentations.insert(source, claim);
+        if previous == Some(claim) {
             return;
         }
         let accepted = match self.port.set_presentation(source, claim) {
@@ -849,6 +850,24 @@ impl SourceRelayAdapter {
             surface: source,
             claim: accepted,
         });
+        if matches!(previous, Some(ClientPresentationClaim::Paused))
+            && matches!(claim, ClientPresentationClaim::Active { .. })
+            && let Some(session) = self.mappings.get(&source).copied()
+            && let Some(commit) = self
+                .cache
+                .get(&source)
+                .and_then(|cached| cached.commit.as_ref())
+                .filter(|commit| commit.mapped)
+                .cloned()
+        {
+            self.send_surface(
+                session,
+                ClientSurfaceEvent {
+                    surface: source,
+                    kind: ClientSurfaceEventKind::Commit(commit),
+                },
+            );
+        }
         let children = self
             .cache
             .iter()

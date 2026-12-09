@@ -1178,7 +1178,11 @@ impl<T: EncodedSourceTransport> HoistSourcePort for EncodedSourcePort<T> {
             .state
             .as_mut()
             .ok_or_else(|| protocol_error("encoded source is disconnected"))?;
-        Ok(state.pacing.set(surface, claim))
+        let accepted = state.pacing.set(surface, claim);
+        if matches!(claim, ClientPresentationClaim::Active { .. }) {
+            self.progress()?;
+        }
+        Ok(accepted)
     }
     fn submit(&mut self, command: SourcePortCommand) -> HoistPortResult<()> {
         self.refresh_admission();

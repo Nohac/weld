@@ -9,8 +9,8 @@ use weld_hoist_core::session::{
 };
 use weld_hoist_protocol::device::ApplicationInfo;
 
-const RETRY_PENDING: Duration = Duration::from_secs(2);
-const REFRESH_READY: Duration = Duration::from_secs(12);
+const RETRY_PENDING: Duration = Duration::from_millis(350);
+const REFRESH_READY: Duration = Duration::from_secs(30);
 const RETRY_UNAVAILABLE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,11 +30,18 @@ enum Access {
     Denied,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollState {
+    Scheduled { at: Instant, priority: bool },
+    Pinned,
+}
+
 struct Entry {
     target: ThumbnailTarget,
     revision: Option<ThumbnailRevision>,
     view: ThumbnailView,
-    next_poll: Instant,
+    parked: bool,
+    poll: PollState,
 }
 
 struct InFlight {
@@ -65,11 +72,29 @@ impl ThumbnailCache {
         self.in_flight = None;
     }
 
+    /// Prioritize capturing the final frame of a window the user just left,
+    /// then freeze that snapshot while the window stays parked.
+    pub fn mark_parked(&mut self, window: u64, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(&window) {
+            entry.parked = true;
+            entry.poll = PollState::Scheduled {
+                at: now,
+                priority: true,
+            };
+        }
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         if self.access == Access::Denied || self.in_flight.is_some() {
             return None;
         }
-        self.entries.values().map(|entry| entry.next_poll).min()
+        self.entries
+            .values()
+            .filter_map(|entry| match entry.poll {
+                PollState::Scheduled { at, .. } => Some(at),
+                PollState::Pinned => None,
+            })
+            .min()
     }
 
     pub fn poll(
@@ -89,15 +114,30 @@ impl ThumbnailCache {
                 window: app.window,
                 surface: app.surface,
             };
-            self.entries.entry(app.window).or_insert_with(|| Entry {
+            let entry = self.entries.entry(app.window).or_insert_with(|| Entry {
                 target,
                 revision: None,
                 view: match self.access {
                     Access::Allowed => ThumbnailView::Pending,
                     Access::Denied => ThumbnailView::Unavailable,
                 },
-                next_poll: now,
+                parked: app.hoisted_here,
+                poll: PollState::Scheduled {
+                    at: now,
+                    priority: app.hoisted_here,
+                },
             });
+            if entry.parked && !app.hoisted_here {
+                entry.parked = false;
+                if entry.poll == PollState::Pinned {
+                    entry.poll = PollState::Scheduled {
+                        at: now,
+                        priority: false,
+                    };
+                }
+            } else if !entry.parked && app.hoisted_here {
+                entry.parked = true;
+            }
         }
 
         if let Some(mut active) = self.in_flight.take() {
@@ -111,7 +151,10 @@ impl ThumbnailCache {
                 }
                 Err(_) => {
                     if let Some(entry) = self.entries.get_mut(&active.window) {
-                        entry.next_poll = now + RETRY_UNAVAILABLE;
+                        entry.poll = PollState::Scheduled {
+                            at: now + RETRY_UNAVAILABLE,
+                            priority: false,
+                        };
                     }
                 }
             }
@@ -124,9 +167,14 @@ impl ThumbnailCache {
         let due = self
             .entries
             .iter()
-            .filter(|(_, entry)| entry.next_poll <= now)
-            .min_by_key(|(_, entry)| entry.next_poll)
-            .map(|(&window, entry)| (window, entry.target, entry.revision));
+            .filter_map(|(&window, entry)| match entry.poll {
+                PollState::Scheduled { at, priority } if at <= now => {
+                    Some((!priority, at, window, entry.target, entry.revision))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(rank, at, window, _, _)| (rank, at, window))
+            .map(|(_, _, window, target, revision)| (window, target, revision));
 
         if let Some((window, target, if_revision)) = due {
             match services.thumbnail(ThumbnailRequest {
@@ -138,7 +186,10 @@ impl ThumbnailCache {
                 }
                 Err(_) => {
                     if let Some(entry) = self.entries.get_mut(&window) {
-                        entry.next_poll = now + RETRY_UNAVAILABLE;
+                        entry.poll = PollState::Scheduled {
+                            at: now + RETRY_UNAVAILABLE,
+                            priority: false,
+                        };
                     }
                 }
             }
@@ -153,7 +204,11 @@ impl ThumbnailCache {
         now: Instant,
     ) {
         match status {
-            ThumbnailStatus::Image { revision, .. } => {
+            ThumbnailStatus::Image {
+                revision,
+                freshness,
+                ..
+            } => {
                 if let Some(image) = image
                     && let Some(entry) = self.entries.get_mut(&window)
                 {
@@ -165,13 +220,40 @@ impl ThumbnailCache {
                         width: header.width,
                         height: header.height,
                     };
-                    entry.next_poll = now + REFRESH_READY;
+                    entry.poll = if freshness.stale {
+                        PollState::Scheduled {
+                            at: now + RETRY_PENDING,
+                            priority: entry.parked,
+                        }
+                    } else if entry.parked {
+                        PollState::Pinned
+                    } else {
+                        PollState::Scheduled {
+                            at: now + REFRESH_READY,
+                            priority: false,
+                        }
+                    };
                 }
             }
-            ThumbnailStatus::Unchanged { revision, .. } => {
+            ThumbnailStatus::Unchanged {
+                revision,
+                freshness,
+            } => {
                 if let Some(entry) = self.entries.get_mut(&window) {
                     entry.revision = Some(revision);
-                    entry.next_poll = now + REFRESH_READY;
+                    entry.poll = if freshness.stale {
+                        PollState::Scheduled {
+                            at: now + RETRY_PENDING,
+                            priority: entry.parked,
+                        }
+                    } else if entry.parked {
+                        PollState::Pinned
+                    } else {
+                        PollState::Scheduled {
+                            at: now + REFRESH_READY,
+                            priority: false,
+                        }
+                    };
                 }
             }
             ThumbnailStatus::Pending => {
@@ -179,14 +261,22 @@ impl ThumbnailCache {
                     if !matches!(entry.view, ThumbnailView::Ready { .. }) {
                         entry.view = ThumbnailView::Pending;
                     }
-                    entry.next_poll = now + RETRY_PENDING;
+                    entry.poll = PollState::Scheduled {
+                        at: now + RETRY_PENDING,
+                        priority: entry.parked,
+                    };
                 }
             }
             ThumbnailStatus::Unavailable => {
                 if let Some(entry) = self.entries.get_mut(&window) {
-                    entry.revision = None;
-                    entry.view = ThumbnailView::Unavailable;
-                    entry.next_poll = now + RETRY_UNAVAILABLE;
+                    if !entry.parked || !matches!(entry.view, ThumbnailView::Ready { .. }) {
+                        entry.revision = None;
+                        entry.view = ThumbnailView::Unavailable;
+                    }
+                    entry.poll = PollState::Scheduled {
+                        at: now + RETRY_UNAVAILABLE,
+                        priority: false,
+                    };
                 }
             }
             ThumbnailStatus::Denied => {
@@ -194,6 +284,7 @@ impl ThumbnailCache {
                 for entry in self.entries.values_mut() {
                     entry.revision = None;
                     entry.view = ThumbnailView::Unavailable;
+                    entry.poll = PollState::Pinned;
                 }
             }
         }

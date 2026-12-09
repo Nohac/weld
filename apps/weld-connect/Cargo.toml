@@ -22,7 +22,7 @@ blitz-shell = { git = "https://github.com/DioxusLabs/blitz", rev = "d1b433edbc13
 blitz-traits = { git = "https://github.com/DioxusLabs/blitz", rev = "d1b433edbc13da889228ae4f92908f7c28514019" }
 anyhow = "1"
 dioxus = { version = "=0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks", "router", "document", "asset"] }
-dioxus-native = { git = "https://github.com/DioxusLabs/blitz", rev = "d1b433edbc13da889228ae4f92908f7c28514019", default-features = false, features = ["prelude", "vello-hybrid", "system-fonts"] }
+dioxus-native = { git = "https://github.com/DioxusLabs/blitz", rev = "d1b433edbc13da889228ae4f92908f7c28514019", default-features = false, features = ["prelude", "vello-hybrid", "system-fonts", "data-uri"] }
 manganis = "=0.7.10"
 wgpu = { version = "=30.0.0", default-features = false, features = ["gles", "wgsl"] }
 futures-timer = "3"

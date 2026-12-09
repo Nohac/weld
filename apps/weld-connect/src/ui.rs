@@ -607,12 +607,14 @@ fn Applications(id: String) -> Element {
                                                     },
                                                     match thumb {
                                                         Some(ThumbnailView::Ready { data_uri, .. }) => rsx! {
-                                                            img { class: Styles::thumb_image, src: "{data_uri}" }
+                                                            img { class: Styles::recents_image, src: "{data_uri}" }
                                                         },
                                                         _ => rsx! {
-                                                            div { class: Styles::monogram, "{initial}" }
-                                                            p { class: Styles::label, "{title}" }
-                                                            p { class: Styles::detail, "Paused at phone size · tap to resume" }
+                                                            div { class: Styles::recents_preview_empty,
+                                                                div { class: Styles::monogram, "{initial}" }
+                                                                p { class: Styles::label, "{title}" }
+                                                                p { class: Styles::detail, "Paused at phone size · tap to resume" }
+                                                            }
                                                         },
                                                     }
                                                 }

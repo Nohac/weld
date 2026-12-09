@@ -376,9 +376,11 @@ impl Manager {
         let previous = std::mem::replace(&mut self.stream, StreamLifecycle::Idle);
         if let StreamLifecycle::Streaming(playback) = previous
             && let Some(peer) = self.peers.get_mut(&playback.identity)
-            && let Some(receiver) = &mut peer.receiver
         {
-            receiver.select(None);
+            if let Some(receiver) = &mut peer.receiver {
+                receiver.select(None);
+            }
+            peer.thumbnails.mark_parked(playback.window, Instant::now());
         }
         self.view.stream = StreamPhase::Idle;
     }
@@ -685,7 +687,9 @@ impl Manager {
                     }
                 }
                 let apps = device.control.applications();
-                peer.thumbnails.poll(&device.services, &apps, now);
+                if self.stream.active().is_none() {
+                    peer.thumbnails.poll(&device.services, &apps, now);
+                }
                 apps
             } else {
                 peer.receiver = None;
@@ -851,17 +855,21 @@ fn run(
         } else {
             for _ in input.try_iter() {}
         }
+        let thumbnail_deadline = if manager.stream.active().is_none() {
+            manager
+                .peers
+                .values()
+                .filter_map(|peer| peer.thumbnails.deadline())
+                .min()
+        } else {
+            None
+        };
         let deadline = manager
             .peers
             .values()
             .filter_map(|peer| peer.connection.deadline())
             .chain(manager.stream.deadline())
-            .chain(
-                manager
-                    .peers
-                    .values()
-                    .filter_map(|peer| peer.thumbnails.deadline()),
-            )
+            .chain(thumbnail_deadline)
             .chain(
                 manager
                     .peers
