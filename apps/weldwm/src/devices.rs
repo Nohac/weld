@@ -181,7 +181,7 @@ fn remote_actions(
                                     current.endpoint() == endpoint
                                         && current.phase() == weld_hoist::HoistSessionPhase::Active
                                 })
-                                .map(|_| (None, endpoint, Vec::new()));
+                                .map(|_| (None, endpoint));
                         }
                         let toplevel = clients.get(occupant?.entity()).ok()?;
                         if requested_clients.contains(&toplevel.surface.client()) {
@@ -198,23 +198,11 @@ fn remote_actions(
                         }) {
                             return None;
                         }
-                        let replace = sessions
-                            .iter()
-                            .filter_map(|(session_entity, current)| {
-                                (current.endpoint() == endpoint
-                                    && current.phase() == weld_hoist::HoistSessionPhase::Active
-                                    && current.surface().client() != toplevel.surface.client())
-                                .then_some(session_entity)
-                            })
-                            .collect::<Vec<_>>();
-                        Some((Some(entity), endpoint, replace))
+                        Some((Some(entity), endpoint))
                     });
                 let ok = accepted.is_some();
-                if let Some((Some(window), endpoint, replace)) = accepted {
+                if let Some((Some(window), endpoint)) = accepted {
                     requested_endpoints.insert(endpoint);
-                    for previous in replace {
-                        reclaim.write(ReclaimHoist { session: previous });
-                    }
                     if let Ok((_, _, Some(occupant), _)) = windows.get(window)
                         && let Ok(client) = clients.get(occupant.entity())
                     {
@@ -227,13 +215,26 @@ fn remote_actions(
                 }
                 let _ = answer.send(ok);
             }
-            DeviceAction::Release { session, answer } => {
+            DeviceAction::Release {
+                session,
+                window,
+                answer,
+            } => {
                 if answer.is_closed() {
                     continue;
                 }
                 let endpoint = devices.endpoints.get(&session);
+                let target_session = window.and_then(|window_id| {
+                    windows
+                        .iter()
+                        .find(|(_, managed, _, _)| managed.id.raw() == window_id)
+                        .and_then(|(_, _, _, hoisted)| hoisted.map(|hoisted| hoisted.session()))
+                });
                 for (entity, current) in &sessions {
-                    if Some(&current.endpoint()) == endpoint {
+                    if Some(&current.endpoint()) != endpoint {
+                        continue;
+                    }
+                    if window.is_none() || target_session == Some(entity) {
                         reclaim.write(ReclaimHoist { session: entity });
                     }
                 }

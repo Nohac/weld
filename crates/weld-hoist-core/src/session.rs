@@ -99,6 +99,7 @@ pub enum DeviceAction {
     },
     Release {
         session: SessionId,
+        window: Option<u64>,
         answer: Reply<bool>,
     },
 }
@@ -297,7 +298,9 @@ impl Controller {
                     DeviceAction::Hoist {
                         session, answer, ..
                     } => (*session, answer, true),
-                    DeviceAction::Release { session, answer } => (*session, answer, false),
+                    DeviceAction::Release {
+                        session, answer, ..
+                    } => (*session, answer, false),
                 };
                 let Some(session) = self
                     .sessions

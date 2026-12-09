@@ -109,11 +109,16 @@ impl ServiceSession {
                         .await?,
                     )
                 }
-                DeviceRequest::Release => {
+                DeviceRequest::Release | DeviceRequest::ReleaseWindow(_) => {
+                    let window = match request {
+                        DeviceRequest::ReleaseWindow(window) => Some(window),
+                        _ => None,
+                    };
                     let (answer, pending) = reply_channel();
                     self.service
                         .action(DeviceAction::Release {
                             session: self.id,
+                            window,
                             answer,
                         })
                         .await?;
@@ -215,6 +220,9 @@ impl DeviceClient {
     }
     pub fn release(&self) -> Result<()> {
         self.request(DeviceRequest::Release)
+    }
+    pub fn release_window(&self, window: u64) -> Result<()> {
+        self.request(DeviceRequest::ReleaseWindow(window))
     }
 }
 impl DeviceClientDriver {

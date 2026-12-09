@@ -60,6 +60,7 @@ pub enum DeviceRequest {
     Release,
     Diagnostics(Box<weld_diagnostics::Report>),
     Subscribe,
+    ReleaseWindow(u64),
 }
 #[derive(Serialize, Deserialize)]
 pub enum DeviceReply {
