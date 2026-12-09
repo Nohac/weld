@@ -2924,6 +2924,7 @@ dependencies = [
  "byteorder-lite",
  "moxcms",
  "num-traits",
+ "png",
 ]
 
 [[package]]
@@ -7400,6 +7401,7 @@ dependencies = [
  "dioxus-native",
  "directories",
  "futures-timer",
+ "image",
  "jni 0.22.4",
  "log",
  "manganis",
