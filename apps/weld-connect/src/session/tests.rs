@@ -58,14 +58,14 @@ fn recovery_expires_at_ten_seconds_and_back_cancels_it() {
         until: deadline,
     };
     manager
-        .command(Command::Release { token: second })
+        .command(Command::Park { token: second })
         .expect("back");
     manager.recover_stream(deadline);
     assert!(manager.view.return_to_apps.is_none());
     assert!(matches!(manager.stream, StreamLifecycle::Idle));
 }
 #[test]
-fn stale_release_token_does_not_stop_a_newer_stream() {
+fn stale_park_token_does_not_stop_a_newer_stream() {
     let dir = tempfile::tempdir().expect("directory");
     let mut manager = manager(dir.path());
     let old_token = StreamToken(1);
@@ -78,8 +78,8 @@ fn stale_release_token_does_not_stop_a_newer_stream() {
     };
 
     manager
-        .command(Command::Release { token: old_token })
-        .expect("ignore stale release");
+        .command(Command::Park { token: old_token })
+        .expect("ignore stale park");
     assert_eq!(manager.stream.token(), Some(current_token));
     assert_eq!(
         manager.view.stream,
@@ -90,10 +90,10 @@ fn stale_release_token_does_not_stop_a_newer_stream() {
     );
 
     manager
-        .command(Command::Release {
+        .command(Command::Park {
             token: current_token,
         })
-        .expect("release active stream");
+        .expect("park active stream");
     assert!(matches!(manager.stream, StreamLifecycle::Idle));
     assert_eq!(manager.view.stream, StreamPhase::Idle);
 
@@ -106,13 +106,13 @@ fn stale_release_token_does_not_stop_a_newer_stream() {
         message: "closed".into(),
     };
     manager
-        .command(Command::Release {
+        .command(Command::Park {
             token: current_token,
         })
-        .expect("ignore stale failed release");
+        .expect("ignore stale failed park");
     assert_eq!(manager.stream.token(), Some(failed_token));
     manager
-        .command(Command::Release {
+        .command(Command::Park {
             token: failed_token,
         })
         .expect("clear failed stream");
@@ -120,7 +120,7 @@ fn stale_release_token_does_not_stop_a_newer_stream() {
     assert_eq!(manager.view.stream, StreamPhase::Idle);
 }
 #[test]
-fn starting_stream_waits_for_deadline_and_cancels_on_matching_release() {
+fn starting_stream_waits_for_deadline_and_cancels_on_matching_park() {
     let dir = tempfile::tempdir().expect("directory");
     let mut manager = manager(dir.path());
     let now = Instant::now();
@@ -139,15 +139,15 @@ fn starting_stream_waits_for_deadline_and_cancels_on_matching_release() {
         window: 9,
     };
 
-    // Stale release does not cancel the pending start.
+    // Stale park does not cancel the pending start.
     manager
-        .command(Command::Release { token: first })
-        .expect("ignore stale release");
+        .command(Command::Park { token: first })
+        .expect("ignore stale park");
     assert_eq!(manager.stream.token(), Some(second));
 
-    // Matching release cancels cleanly.
+    // Matching park cancels cleanly.
     manager
-        .command(Command::Release { token: second })
+        .command(Command::Park { token: second })
         .expect("cancel starting stream");
     assert!(matches!(manager.stream, StreamLifecycle::Idle));
     assert_eq!(manager.view.stream, StreamPhase::Idle);

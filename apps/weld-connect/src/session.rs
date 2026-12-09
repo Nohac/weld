@@ -1,7 +1,8 @@
-//! App-lifetime host connections, pairing, and the single active stream.
+//! App-lifetime host connections, pairing, parked windows, and the active stream.
 mod connection;
 #[cfg(test)]
 mod tests;
+mod thumbnails;
 use crate::{
     media,
     store::{Host, Store},
@@ -20,6 +21,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use thumbnails::ThumbnailCache;
+pub use thumbnails::ThumbnailView;
 use weld_client::SurfaceStreamMode;
 use weld_hoist_core::session::{pairing::enrollment::PairingProgress, server::SessionRuntime};
 use weld_hoist_iroh::{
@@ -34,6 +37,8 @@ pub struct PeerSnapshot {
     pub phase: Phase,
     pub error: Option<String>,
     pub applications: Vec<ApplicationInfo>,
+    pub thumbnails: BTreeMap<u64, ThumbnailView>,
+    pub recent: Vec<u64>,
 }
 impl PeerSnapshot {
     pub fn label(&self) -> &'static str {
@@ -87,8 +92,15 @@ pub enum Command {
         window: u64,
         token: StreamToken,
     },
-    Release {
+    Park {
         token: StreamToken,
+    },
+    ReleaseWindow {
+        identity: String,
+        window: u64,
+    },
+    ReleaseAll {
+        identity: String,
     },
 }
 pub enum ConnectionRequest {
@@ -190,6 +202,8 @@ struct Peer {
     profile: IrohConnectionProfile,
     connection: Connection<PendingDeviceSession, DeviceSession>,
     receiver: Option<media::Receiver>,
+    thumbnails: ThumbnailCache,
+    recent: Vec<u64>,
 }
 struct Pairing {
     pending: PendingPairing,
@@ -349,6 +363,8 @@ impl Manager {
                         profile: host.profile()?,
                         connection: Connection::new(Instant::now()),
                         receiver: None,
+                        thumbnails: ThumbnailCache::default(),
+                        recent: Vec::new(),
                     },
                 );
             }
@@ -356,11 +372,20 @@ impl Manager {
         self.view.hosts = self.store.hosts.clone();
         Ok(())
     }
-    fn stop_stream(&mut self) {
+    fn park_stream(&mut self) {
         let previous = std::mem::replace(&mut self.stream, StreamLifecycle::Idle);
         if let StreamLifecycle::Streaming(playback) = previous
             && let Some(peer) = self.peers.get_mut(&playback.identity)
+            && let Some(receiver) = &mut peer.receiver
         {
+            receiver.select(None);
+        }
+        self.view.stream = StreamPhase::Idle;
+    }
+    fn release_all_peers(&mut self) {
+        self.park_stream();
+        for peer in self.peers.values_mut() {
+            peer.recent.clear();
             if let Some(device) = peer.connection.connected() {
                 let _ = device.control.release();
             }
@@ -368,7 +393,6 @@ impl Manager {
                 receiver.select(None);
             }
         }
-        self.view.stream = StreamPhase::Idle;
     }
     fn try_hoist(
         &mut self,
@@ -407,6 +431,8 @@ impl Manager {
         if let Some(receiver) = &mut peer.receiver {
             receiver.select(Some(application.clone()));
         }
+        peer.recent.retain(|&candidate| candidate != window);
+        peer.recent.insert(0, window);
         self.view.stream = StreamPhase::Streaming {
             identity: identity.to_owned(),
             window,
@@ -516,7 +542,7 @@ impl Manager {
                     }
                     _ => {}
                 }
-                self.stop_stream();
+                self.park_stream();
                 self.view.return_to_apps = None;
                 match self.try_hoist(&identity, window, token) {
                     Ok(HoistAttempt::Started) => {}
@@ -541,9 +567,52 @@ impl Manager {
                     }
                 }
             }
-            Command::Release { token } => {
+            Command::Park { token } => {
                 if self.stream.token() == Some(token) {
-                    self.stop_stream();
+                    self.park_stream();
+                }
+            }
+            Command::ReleaseWindow { identity, window } => {
+                let matches_stream = match &self.stream {
+                    StreamLifecycle::Starting {
+                        identity: id,
+                        window: win,
+                        ..
+                    } => id == &identity && *win == window,
+                    StreamLifecycle::Streaming(stream) | StreamLifecycle::Recovering { stream, .. } => {
+                        stream.identity == identity && stream.window == window
+                    }
+                    StreamLifecycle::Idle | StreamLifecycle::Failed { .. } => false,
+                };
+                if matches_stream {
+                    self.park_stream();
+                }
+                if let Some(peer) = self.peers.get_mut(&identity) {
+                    peer.recent.retain(|&candidate| candidate != window);
+                    if let Some(device) = peer.connection.connected() {
+                        let _ = device.control.release_window(window);
+                    }
+                }
+            }
+            Command::ReleaseAll { identity } => {
+                let matches_host = match &self.stream {
+                    StreamLifecycle::Starting { identity: id, .. } => id == &identity,
+                    StreamLifecycle::Streaming(stream) | StreamLifecycle::Recovering { stream, .. } => {
+                        stream.identity == identity
+                    }
+                    StreamLifecycle::Idle | StreamLifecycle::Failed { .. } => false,
+                };
+                if matches_host {
+                    self.park_stream();
+                }
+                if let Some(peer) = self.peers.get_mut(&identity) {
+                    peer.recent.clear();
+                    if let Some(device) = peer.connection.connected() {
+                        let _ = device.control.release();
+                    }
+                    if let Some(receiver) = &mut peer.receiver {
+                        receiver.select(None);
+                    }
                 }
             }
         }
@@ -601,10 +670,12 @@ impl Manager {
                     Ok(())
                 },
             );
-            let selected = self
+            let active_window = self
                 .stream
                 .active()
-                .is_some_and(|stream| stream.identity == *identity);
+                .filter(|stream| stream.identity == *identity)
+                .map(|stream| stream.window);
+            let selected = active_window.is_some();
             let applications = if let Some(device) = peer.connection.connected() {
                 if let Some(error) = device.control.take_error() {
                     if selected {
@@ -613,9 +684,13 @@ impl Manager {
                         self.view.status = error;
                     }
                 }
-                device.control.applications()
+                let apps = device.control.applications();
+                peer.thumbnails.poll(&device.services, &apps, now);
+                apps
             } else {
                 peer.receiver = None;
+                peer.thumbnails.reset();
+                peer.recent.clear();
                 if selected {
                     interrupted = Some(StreamInterruption::Recoverable(
                         "Stream interrupted. Reconnecting to the host…".into(),
@@ -623,6 +698,17 @@ impl Manager {
                 }
                 Vec::new()
             };
+            peer.recent.retain(|&window| {
+                Some(window) == active_window
+                    || applications
+                        .iter()
+                        .any(|app| app.window == window && app.hoisted_here)
+            });
+            for app in &applications {
+                if app.hoisted_here && !peer.recent.contains(&app.window) {
+                    peer.recent.push(app.window);
+                }
+            }
             if let Some(receiver) = &mut peer.receiver {
                 if let Err(error) = receiver.poll() {
                     peer.receiver = None;
@@ -645,13 +731,15 @@ impl Manager {
                     phase: peer.connection.phase(),
                     error: peer.connection.error.clone(),
                     applications,
+                    thumbnails: peer.thumbnails.snapshot(),
+                    recent: peer.recent.clone(),
                 },
             );
         }
         if let Some(interruption) = interrupted
             && let Some(stream) = self.stream.active().cloned()
         {
-            self.stop_stream();
+            self.park_stream();
             match interruption {
                 StreamInterruption::Fatal(message) => {
                     self.stream = StreamLifecycle::Failed {
@@ -681,7 +769,7 @@ impl Manager {
         };
         if now >= *until {
             let target = (stream.identity.clone(), stream.window);
-            self.stop_stream();
+            self.park_stream();
             self.view.return_to_apps = Some(target);
             self.view.navigation_revision = self.view.navigation_revision.wrapping_add(1);
             self.view.status =
@@ -772,6 +860,12 @@ fn run(
                 manager
                     .peers
                     .values()
+                    .filter_map(|peer| peer.thumbnails.deadline()),
+            )
+            .chain(
+                manager
+                    .peers
+                    .values()
                     .filter_map(|peer| peer.receiver.as_ref().and_then(media::Receiver::deadline)),
             )
             .min();
@@ -784,7 +878,7 @@ fn run(
             at.saturating_duration_since(Instant::now()).min(idle)
         }));
     }
-    manager.stop_stream();
+    manager.release_all_peers();
     Ok(())
 }
 fn dns() -> IrohDnsPolicy {
