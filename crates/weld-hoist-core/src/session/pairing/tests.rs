@@ -30,7 +30,6 @@ fn grant() -> DevicePermissions {
     DevicePermissions {
         browse: true,
         hoist: true,
-        thumbnails: true,
         diagnostics: false,
     }
 }

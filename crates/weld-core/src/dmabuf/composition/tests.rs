@@ -282,3 +282,14 @@ fn gpu_capture_cursor_respects_hotspot_scale_alpha_and_hiding() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn scaled_extent_downscales_proportionally_without_upscaling() {
+    assert_eq!(capture::scaled_extent(1920, 1080, 320).unwrap(), (320, 180));
+    assert_eq!(capture::scaled_extent(1080, 1920, 320).unwrap(), (180, 320));
+    assert_eq!(capture::scaled_extent(200, 150, 320).unwrap(), (200, 150));
+    assert_eq!(capture::scaled_extent(4000, 2, 320).unwrap(), (320, 1));
+    assert!(capture::scaled_extent(0, 100, 320).is_err());
+    assert!(capture::scaled_extent(100, 0, 320).is_err());
+    assert!(capture::scaled_extent(100, 100, 0).is_err());
+}

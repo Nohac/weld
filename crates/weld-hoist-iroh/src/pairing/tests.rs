@@ -27,17 +27,16 @@ fn permissions() -> DevicePermissions {
         browse: true,
         hoist: true,
         diagnostics: false,
-        thumbnails: true,
     }
 }
 
 #[test]
-fn existing_browse_grants_require_explicit_thumbnail_consent() {
-    let existing: DevicePermissions =
+fn browse_grant_enables_thumbnails_without_separate_flag() {
+    let grant: DevicePermissions =
         serde_json::from_str(r#"{"browse":true,"hoist":true,"diagnostics":false}"#)
-            .expect("existing grant");
-    assert!(!existing.thumbnails);
-    assert!(!DevicePermissions::default().thumbnails);
+            .expect("grant");
+    assert!(grant.browse);
+    assert!(grant.hoist);
 }
 fn wait(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);

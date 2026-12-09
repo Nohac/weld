@@ -41,7 +41,7 @@ impl ServiceSession {
                 ServiceRequest::Thumbnail(request) => {
                     let allowed = || {
                         self.access.is_authorized()
-                            && permissions().is_some_and(|grant| grant.browse && grant.thumbnails)
+                            && permissions().is_some_and(|grant| grant.browse)
                     };
                     let mut response = if allowed() {
                         match self.service.thumbnail(self.id, request) {

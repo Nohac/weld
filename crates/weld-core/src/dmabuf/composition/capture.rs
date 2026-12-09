@@ -34,10 +34,31 @@ impl SourceCapture {
     }
 
     pub fn capture(&mut self, frame: &ComposedBuffer) -> Result<SourceCaptureTask> {
-        let row_bytes = (u64::from(frame.extent.width) * 4).next_multiple_of(256);
+        self.capture_to_extent(frame, frame.extent.width, frame.extent.height)
+    }
+
+    /// Render the composed window directly at a thumbnail size fitted inside `max_edge`
+    /// without upscaling, minimizing GPU readback and PNG encode cost.
+    pub fn capture_scaled(
+        &mut self,
+        frame: &ComposedBuffer,
+        max_edge: u32,
+    ) -> Result<(u32, u32, SourceCaptureTask)> {
+        let (width, height) = scaled_extent(frame.extent.width, frame.extent.height, max_edge)?;
+        let task = self.capture_to_extent(frame, width, height)?;
+        Ok((width, height, task))
+    }
+
+    fn capture_to_extent(
+        &mut self,
+        frame: &ComposedBuffer,
+        width: u32,
+        height: u32,
+    ) -> Result<SourceCaptureTask> {
+        let row_bytes = (u64::from(width) * 4).next_multiple_of(256);
         ensure!(
             row_bytes
-                .checked_mul(u64::from(frame.extent.height))
+                .checked_mul(u64::from(height))
                 .is_some_and(|bytes| bytes <= 64 * 1024 * 1024),
             "window snapshot exceeds the 64 MiB readback budget; reduce the application viewport"
         );
@@ -61,8 +82,8 @@ impl SourceCapture {
         let texture = compositor.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("window snapshot"),
             size: wgpu::Extent3d {
-                width: frame.extent.width,
-                height: frame.extent.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -84,8 +105,8 @@ impl SourceCapture {
             &compositor.device,
             &mut encoder,
             &texture,
-            frame.extent.width,
-            frame.extent.height,
+            width,
+            height,
             FORMAT,
         );
         let submission = compositor
@@ -101,6 +122,18 @@ impl SourceCapture {
             frame: Some(frame.clone()),
         })
     }
+}
+
+pub(super) fn scaled_extent(width: u32, height: u32, max_edge: u32) -> Result<(u32, u32)> {
+    ensure!(width > 0 && height > 0 && max_edge > 0, "empty capture extent");
+    let longest = width.max(height);
+    if longest <= max_edge {
+        return Ok((width, height));
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let out_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_edge);
+    let out_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_edge);
+    Ok((out_w, out_h))
 }
 
 impl SourceCaptureTask {

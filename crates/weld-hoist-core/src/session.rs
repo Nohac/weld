@@ -211,7 +211,6 @@ impl Controller {
         self.thumbnails.retain(|target| {
             self.sessions.values().any(|session| {
                 session.permissions.browse
-                    && session.permissions.thumbnails
                     && session
                         .applications
                         .iter()
@@ -335,11 +334,7 @@ impl Controller {
                 }
                 let status = match self.sessions.get(&session) {
                     None => Some(ThumbnailStatus::Unavailable),
-                    Some(session)
-                        if !session.permissions.browse || !session.permissions.thumbnails =>
-                    {
-                        Some(ThumbnailStatus::Denied)
-                    }
+                    Some(session) if !session.permissions.browse => Some(ThumbnailStatus::Denied),
                     Some(session)
                         if !session.applications.iter().any(|app| {
                             app.window == request.target.window
@@ -361,7 +356,11 @@ impl Controller {
             Event::Invalidate(target) => self.thumbnails.invalidate(target),
             Event::TakeCapture(answer) => {
                 if !answer.is_closed() {
-                    let _ = answer.send(self.thumbnails.take(now));
+                    let capture = self.thumbnails.take(now);
+                    let notify = capture.is_some();
+                    if answer.send(capture).is_ok() && notify {
+                        (self.notify)();
+                    }
                 }
             }
             Event::CompleteCapture {

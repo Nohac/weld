@@ -1,10 +1,16 @@
 //! Distribution-owned approval controls and remote application selection.
+#[path = "devices_thumbnails.rs"]
+mod thumbnails;
 use anyhow::{Context as ContextExt, Result};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use weld_app::{
     WeldApp,
@@ -68,12 +74,21 @@ pub(crate) fn install(
 ) -> Result<ControlService> {
     let policy = app.policy_wake()?;
     let (media, wake) = weld_core::host::client_runtime_notifier()?;
+    let thumbnail_requested = Arc::new(AtomicBool::new(false));
     let sessions = SourceSessions::new(
         {
             let media = media.clone();
             move || media.notify()
         },
-        move || policy.notify(),
+        {
+            let media = media.clone();
+            let thumbnail_requested = thumbnail_requested.clone();
+            move || {
+                thumbnail_requested.store(true, Ordering::Release);
+                let _ = media.notify();
+                policy.notify()
+            }
+        },
         options.codec,
     )?
     .with_access(access.clone());
@@ -86,27 +101,40 @@ pub(crate) fn install(
         crate::control::native_operations(launcher, drag),
     )?;
     let capabilities = app.external_dmabuf_capabilities()?;
+    let thumbnail_render_node = capabilities.as_ref().map(|caps| caps.render_node.clone());
     let budget = weld_hoist_encoded::SharedBitrateBudget::new(8_000_000)?;
     let (adapter, arrivals) = source_sessions_registration(
         sessions.admissions(),
         ClientSourceId::new(2),
         weld_core::WAYLAND_CLIENT_SOURCE,
         budget,
-        move |codec| {
-            let render_node = capabilities
-                .as_ref()
-                .context("host GPU cannot encode a remote application")?
-                .render_node
-                .clone();
-            let notifier = media.clone();
-            weld_hoist_encoded::encode_backend(render_node, codec, None, move || {
-                if let Err(error) = notifier.notify() {
-                    tracing::warn!(%error, "could not wake desktop encoder");
-                }
-            })
+        {
+            let media = media.clone();
+            move |codec| {
+                let render_node = capabilities
+                    .as_ref()
+                    .context("host GPU cannot encode a remote application")?
+                    .render_node
+                    .clone();
+                let notifier = media.clone();
+                weld_hoist_encoded::encode_backend(render_node, codec, None, move || {
+                    if let Err(error) = notifier.notify() {
+                        tracing::warn!(%error, "could not wake desktop encoder");
+                    }
+                })
+            }
         },
     );
+    let thumbnail_adapter = thumbnails::registration(
+        ClientSourceId::new(4),
+        weld_core::WAYLAND_CLIENT_SOURCE,
+        sessions.services().clone(),
+        thumbnail_render_node,
+        media,
+        thumbnail_requested,
+    );
     app.add_client_adapter(adapter)
+        .add_client_adapter(thumbnail_adapter)
         .add_client_wake_source(wake)
         .insert_resource(Devices {
             sessions: sessions.clone(),

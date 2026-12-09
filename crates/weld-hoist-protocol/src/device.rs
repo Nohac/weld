@@ -12,9 +12,6 @@ pub struct DevicePermissions {
     pub hoist: bool,
     #[serde(default)]
     pub diagnostics: bool,
-    /// Permission to fetch application pixels while browsing the catalogue.
-    #[serde(default)]
-    pub thumbnails: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

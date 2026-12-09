@@ -379,7 +379,6 @@ fn main() -> Result<()> {
                                 browse: true,
                                 hoist: true,
                                 diagnostics: false,
-                                thumbnails: true,
                             },
                         },
                     )?;
@@ -400,13 +399,12 @@ fn main() -> Result<()> {
             };
             for device in devices {
                 println!(
-                    "{}  {:?}  browse={} hoist={} diagnostics={} thumbnails={}",
+                    "{}  {:?}  browse={} hoist={} diagnostics={}",
                     device.identity,
                     device.name,
                     device.permissions.browse,
                     device.permissions.hoist,
                     device.permissions.diagnostics,
-                    device.permissions.thumbnails
                 );
             }
         }
