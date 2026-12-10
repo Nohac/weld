@@ -133,7 +133,7 @@ impl Plugin for TilePlugin {
             .add_observer(history::remember_tree_change)
             .add_systems(
                 PreUpdate,
-                sync_group_headers
+                (sync_group_headers, sync_resize_edges)
                     .after(TileSystems::Layout)
                     .in_set(WindowSystems::Management),
             )
@@ -172,6 +172,7 @@ impl Plugin for TilePlugin {
                     repair_focus,
                     layout::request_layout,
                     sync_group_headers,
+                    sync_resize_edges,
                 )
                     .chain()
                     .in_set(TileSystems::Prepare),
@@ -713,6 +714,34 @@ fn sync_group_headers(
             commands
                 .entity(window)
                 .remove::<weld_window::WindowGroupHeader>();
+        }
+    }
+}
+
+fn sync_resize_edges(
+    windows: Query<
+        (
+            Entity,
+            Has<TileParent>,
+            Option<&weld_window::WindowResizeEdges>,
+        ),
+        With<ManagedWindow>,
+    >,
+    parents: Query<&TileParent>,
+    containers: Query<&crate::TileContainer>,
+    mut commands: Commands,
+) {
+    for (window, tiled, current) in &windows {
+        let next = tiled.then(|| crate::resize::window_resize_edges(window, &parents, &containers));
+        if current.copied() == next {
+            continue;
+        }
+        if let Some(edges) = next {
+            commands.entity(window).insert(edges);
+        } else {
+            commands
+                .entity(window)
+                .remove::<weld_window::WindowResizeEdges>();
         }
     }
 }

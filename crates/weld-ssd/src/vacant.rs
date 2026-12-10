@@ -19,7 +19,7 @@ use bevy::{
     text::FontSize,
     window::RequestRedraw,
 };
-use weld_window::persistence::PersistentWindow;
+use weld_window::{WindowResizeEdges, persistence::PersistentWindow};
 
 use crate::{FrameGeometry, SsdSettings, window_scene};
 
@@ -45,6 +45,7 @@ fn text_font(settings: &SsdSettings) -> TextFont {
 pub(super) fn scene(
     window: Entity,
     geometry: FrameGeometry,
+    edges: WindowResizeEdges,
     settings: &SsdSettings,
     persistent: Option<&PersistentWindow>,
 ) -> impl Scene {
@@ -70,7 +71,7 @@ pub(super) fn scene(
             Pickable::IGNORE
         ]
     };
-    window_scene(content, geometry)
+    window_scene(content, geometry, edges)
 }
 
 type VacantLabels<'w, 's> = Query<

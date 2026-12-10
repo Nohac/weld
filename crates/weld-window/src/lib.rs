@@ -143,6 +143,43 @@ pub struct WindowGroupHeader {
     pub bottom_right: bool,
 }
 
+/// Edges on a window's own frame that can initiate a pointer resize.
+///
+/// Managers that restrict resize boundaries (such as a tiler) publish this
+/// component so frame chrome only exposes active resize handles and cursors.
+/// Windows without this component default to all edges.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowResizeEdges {
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl WindowResizeEdges {
+    pub const fn all() -> Self {
+        Self {
+            top: true,
+            bottom: true,
+            left: true,
+            right: true,
+        }
+    }
+
+    pub const fn contains(self, edge: ToplevelResizeEdge) -> bool {
+        match edge {
+            ToplevelResizeEdge::Top => self.top,
+            ToplevelResizeEdge::Bottom => self.bottom,
+            ToplevelResizeEdge::Left => self.left,
+            ToplevelResizeEdge::Right => self.right,
+            ToplevelResizeEdge::TopLeft => self.top && self.left,
+            ToplevelResizeEdge::TopRight => self.top && self.right,
+            ToplevelResizeEdge::BottomLeft => self.bottom && self.left,
+            ToplevelResizeEdge::BottomRight => self.bottom && self.right,
+        }
+    }
+}
+
 /// Retained preference to keep a floating window on its output across workspace switches.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct StickyWindow;
@@ -668,6 +705,14 @@ pub struct WindowMoveHandle;
 /// Marks presentation geometry that an active manager may bind as a resize handle.
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowResizeHandle(pub ToplevelResizeEdge);
+
+/// Explicit window target and layout anchor for a [`WindowResizeHandle`] mounted
+/// outside a [`WindowProjection`] (such as a shared tab or stack group frame).
+#[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowResizeAnchor {
+    pub window: Entity,
+    pub anchor: Entity,
+}
 
 /// Marks presentation geometry that an active manager may bind as a close control.
 #[derive(Component, Clone, Copy, Debug, Default)]

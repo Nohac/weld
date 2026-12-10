@@ -178,7 +178,7 @@ pub(crate) fn request(
         editor
             .commands
             .entity(window)
-            .remove::<(TileParent, LayoutRect)>()
+            .remove::<(TileParent, LayoutRect, weld_window::WindowResizeEdges)>()
             .insert((FloatingWindow, remembered, WindowZOrder(1)));
         editor.retire_empty_ancestors(parent.entity(), owner.0);
     } else {

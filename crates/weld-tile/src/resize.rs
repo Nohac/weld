@@ -14,7 +14,7 @@ use bevy::ecs::{
 use weld_app::surface::ToplevelResizeEdge;
 use weld_window::{
     WindowCommand, WindowCommandKind, WindowIntent, WindowIntentKind, WindowInteractionKind,
-    WindowInteractionSession, WindowVisibility, fullscreen::WindowFullscreen,
+    WindowInteractionSession, WindowResizeEdges, WindowVisibility, fullscreen::WindowFullscreen,
     pointer::PointerInteractionRequest,
 };
 
@@ -27,8 +27,136 @@ struct Boundary {
 
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TileResizeSession {
+    anchor: Entity,
     horizontal: Option<Boundary>,
     vertical: Option<Boundary>,
+}
+
+fn find_boundary(
+    mut branch: Entity,
+    axis: SplitAxis,
+    leading: bool,
+    stop_at_group: bool,
+    parents: &Query<&TileParent>,
+    containers: &Query<&TileContainer>,
+) -> Option<Boundary> {
+    for _ in 0..=MAX_DEPTH {
+        let parent = parents.get(branch).ok()?.entity();
+        let container = containers.get(parent).ok()?;
+        if stop_at_group && !container.layout.is_split() {
+            return None;
+        }
+        let index = container
+            .children
+            .iter()
+            .position(|child| child.entity == branch)?;
+        if container.layout == crate::TileLayout::Split(axis) {
+            let first = if leading {
+                index.checked_sub(1)
+            } else {
+                Some(index)
+            };
+            if let Some(first) = first
+                && let Some(second) = container.children.get(first + 1)
+            {
+                return Some(Boundary {
+                    parent,
+                    first: container.children[first].entity,
+                    second: second.entity,
+                });
+            }
+        }
+        branch = parent;
+    }
+    None
+}
+
+/// Active resize edges on a tiled leaf window's own frame.
+///
+/// The top edge stops at any enclosing tabbed/stacked header bar so the seam
+/// between an application and its tab/stack header never exposes a resize
+/// handle; the enclosing outer group frame owns the top handle above its tabs.
+pub(crate) fn window_resize_edges(
+    window: Entity,
+    parents: &Query<&TileParent>,
+    containers: &Query<&TileContainer>,
+) -> WindowResizeEdges {
+    WindowResizeEdges {
+        top: find_boundary(window, SplitAxis::Vertical, true, true, parents, containers).is_some(),
+        bottom: find_boundary(
+            window,
+            SplitAxis::Vertical,
+            false,
+            false,
+            parents,
+            containers,
+        )
+        .is_some(),
+        left: find_boundary(
+            window,
+            SplitAxis::Horizontal,
+            true,
+            false,
+            parents,
+            containers,
+        )
+        .is_some(),
+        right: find_boundary(
+            window,
+            SplitAxis::Horizontal,
+            false,
+            false,
+            parents,
+            containers,
+        )
+        .is_some(),
+    }
+}
+
+/// Active resize edges on an outer tabbed/stacked group container's own frame.
+pub fn container_resize_edges(
+    container: Entity,
+    parents: &Query<&TileParent>,
+    containers: &Query<&TileContainer>,
+) -> WindowResizeEdges {
+    WindowResizeEdges {
+        top: find_boundary(
+            container,
+            SplitAxis::Vertical,
+            true,
+            false,
+            parents,
+            containers,
+        )
+        .is_some(),
+        bottom: find_boundary(
+            container,
+            SplitAxis::Vertical,
+            false,
+            false,
+            parents,
+            containers,
+        )
+        .is_some(),
+        left: find_boundary(
+            container,
+            SplitAxis::Horizontal,
+            true,
+            false,
+            parents,
+            containers,
+        )
+        .is_some(),
+        right: find_boundary(
+            container,
+            SplitAxis::Horizontal,
+            false,
+            false,
+            parents,
+            containers,
+        )
+        .is_some(),
+    }
 }
 
 #[derive(SystemParam)]
@@ -38,42 +166,18 @@ pub(crate) struct Boundaries<'w, 's> {
 }
 
 impl Boundaries<'_, '_> {
-    fn find(&self, mut branch: Entity, axis: SplitAxis, leading: bool) -> Option<Boundary> {
-        for _ in 0..=MAX_DEPTH {
-            let parent = self.parents.get(branch).ok()?.entity();
-            let container = self.containers.get(parent).ok()?;
-            let index = container
-                .children
-                .iter()
-                .position(|child| child.entity == branch)?;
-            if container.layout == crate::TileLayout::Split(axis) {
-                let first = if leading {
-                    index.checked_sub(1)
-                } else {
-                    Some(index)
-                };
-                if let Some(first) = first
-                    && let Some(second) = container.children.get(first + 1)
-                {
-                    return Some(Boundary {
-                        parent,
-                        first: container.children[first].entity,
-                        second: second.entity,
-                    });
-                }
-            }
-            branch = parent;
-        }
-        None
+    fn find(&self, branch: Entity, axis: SplitAxis, leading: bool) -> Option<Boundary> {
+        find_boundary(branch, axis, leading, false, &self.parents, &self.containers)
     }
 
-    fn for_edges(&self, window: Entity, edges: ToplevelResizeEdge) -> TileResizeSession {
+    fn for_edges(&self, anchor: Entity, edges: ToplevelResizeEdge) -> TileResizeSession {
         TileResizeSession {
+            anchor,
             horizontal: (edges.has_left() || edges.has_right())
-                .then(|| self.find(window, SplitAxis::Horizontal, edges.has_left()))
+                .then(|| self.find(anchor, SplitAxis::Horizontal, edges.has_left()))
                 .flatten(),
             vertical: (edges.has_top() || edges.has_bottom())
-                .then(|| self.find(window, SplitAxis::Vertical, edges.has_top()))
+                .then(|| self.find(anchor, SplitAxis::Vertical, edges.has_top()))
                 .flatten(),
         }
     }
@@ -93,7 +197,8 @@ pub(crate) fn begin(
     let Ok((WindowVisibility::Visible, None)) = windows.get(event.window) else {
         return;
     };
-    let session = boundaries.for_edges(event.window, edges);
+    let anchor = event.anchor.unwrap_or(event.window);
+    let session = boundaries.for_edges(anchor, edges);
     if session.horizontal.is_none() && session.vertical.is_none() {
         return;
     }
@@ -111,7 +216,8 @@ pub(crate) fn validate_sessions(
 ) {
     for (window, session) in &sessions {
         let valid = windows.get(window).is_ok_and(|(visibility, interaction)| {
-            *visibility == WindowVisibility::Visible && matches!(interaction.kind, WindowInteractionKind::Resize(edges) if boundaries.for_edges(window, edges) == *session)
+            *visibility == WindowVisibility::Visible
+                && matches!(interaction.kind, WindowInteractionKind::Resize(edges) if boundaries.for_edges(session.anchor, edges) == *session)
         });
         if !valid {
             end(&mut commands, window);

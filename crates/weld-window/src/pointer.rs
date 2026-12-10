@@ -9,7 +9,7 @@ use crate::{
     FocusedWindow, ManagedBy, WindowClientResolver, WindowCloseHandle, WindowCommand,
     WindowCommandKind, WindowGeometry, WindowIntent, WindowIntentKind, WindowInteractionKind,
     WindowInteractionSession, WindowMoveHandle, WindowOutput, WindowProjectionLookup,
-    WindowResizeHandle, WindowSystems, WindowVisibility,
+    WindowResizeAnchor, WindowResizeHandle, WindowSystems, WindowVisibility,
     fullscreen::{FullscreenOccluded, WindowFullscreen},
 };
 use bevy::{
@@ -58,6 +58,8 @@ use weld_window_config::WindowPointerSettings;
 #[derive(Event, Clone, Copy, Debug)]
 pub struct PointerInteractionRequest {
     pub window: Entity,
+    /// Optional layout-policy anchor when resizing via a shared container handle.
+    pub anchor: Option<Entity>,
     pub kind: WindowInteractionKind,
     pub control: PointerInteractionControl,
 }
@@ -264,13 +266,17 @@ struct PointerTargets<'w, 's> {
 }
 
 impl PointerTargets<'_, '_> {
-    fn available_window_for(&self, target: Entity) -> Option<Entity> {
-        let window = self.projections.window_for(target)?;
+    fn available_window(&self, window: Entity) -> Option<Entity> {
         self.windows
             .get(window)
             .ok()
             .filter(|interaction| interaction.is_none() && !self.fullscreen.contains(window))
             .map(|_| window)
+    }
+
+    fn available_window_for(&self, target: Entity) -> Option<Entity> {
+        let window = self.projections.window_for(target)?;
+        self.available_window(window)
     }
 
     fn owned_window_for(&self, target: Entity) -> Option<Entity> {
@@ -328,7 +334,7 @@ fn begin_move_handle(
 fn begin_resize_handle(
     press: On<PointerPress>,
     capture: Res<ShortcutCapture>,
-    handles: Query<&WindowResizeHandle>,
+    handles: Query<(&WindowResizeHandle, Option<&WindowResizeAnchor>)>,
     targets: PointerTargets,
     mut commands: Commands,
 ) {
@@ -338,18 +344,29 @@ fn begin_resize_handle(
     {
         return;
     }
-    let Ok(handle) = handles.get(press.entity) else {
+    let Ok((handle, anchor)) = handles.get(press.entity) else {
         return;
     };
-    let Some(window) = targets.available_window_for(press.entity) else {
-        return;
+    let (window, anchor) = match anchor {
+        Some(anchor) => {
+            let Some(window) = targets.available_window(anchor.window) else {
+                return;
+            };
+            (window, Some(anchor.anchor))
+        }
+        None => {
+            let Some(window) = targets.available_window_for(press.entity) else {
+                return;
+            };
+            (window, None)
+        }
     };
-    request_interaction(
-        &mut commands,
+    commands.trigger(PointerInteractionRequest {
         window,
-        WindowInteractionKind::Resize(handle.0),
-        PointerInteractionControl::Pointer(MouseButton::Left),
-    );
+        anchor,
+        kind: WindowInteractionKind::Resize(handle.0),
+        control: PointerInteractionControl::Pointer(MouseButton::Left),
+    });
 }
 
 fn close_window(
@@ -543,6 +560,7 @@ fn request_interaction(
 ) {
     commands.trigger(PointerInteractionRequest {
         window,
+        anchor: None,
         kind,
         control,
     });

@@ -408,6 +408,7 @@ struct HeaderViews<'w, 's> {
 
 type HeaderChanges = Or<(
     Changed<weld_window::attention::WindowAttention>,
+    Changed<TileContainer>,
     Changed<TileHeaders>,
     Changed<TileGeometry>,
     Changed<TileParent>,

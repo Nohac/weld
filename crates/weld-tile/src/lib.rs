@@ -37,6 +37,7 @@ pub const MAX_DEPTH: usize = 64;
 pub use history::TileFocusHistory;
 pub use layout::LayoutRect as TileGeometry;
 pub use plugin::TilePlugin;
+pub use resize::container_resize_edges;
 pub use selection::{TileSelect, TileSelection};
 
 /// Management publication points. Deferred edits finish between each set.

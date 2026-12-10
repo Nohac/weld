@@ -47,13 +47,13 @@ use weld_window::{
     FloatingWindow, FocusedWindow, ManagedWindow, PresentationOffset, PresentsWindow,
     PrimaryWindowPresentation, WindowClientResolver, WindowGeometryAnchor,
     WindowInteractionSession, WindowMoveHandle, WindowOutput, WindowOutputIntersections,
-    WindowPresentationOverride, WindowProjection, WindowResizeHandle, WindowSplitEdge,
-    WindowSystems, WindowVacancy, WindowZOrder,
+    WindowPresentationOverride, WindowProjection, WindowResizeEdges, WindowResizeHandle,
+    WindowSplitEdge, WindowSystems, WindowVacancy, WindowZOrder,
 };
 use weld_window_ui::{WindowFramePolicy, surface_content_with_node};
 
 const HEADER_HEIGHT: f32 = 30.0;
-const RESIZE_GRAB_EXTENT: f32 = 12.0;
+pub const RESIZE_GRAB_EXTENT: f32 = 12.0;
 const UNFOCUSED_BORDER: Color = Color::srgb(0.28, 0.34, 0.42);
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -110,34 +110,42 @@ type StyledWindows<'w, 's> = Query<
         Has<weld_window::fullscreen::WindowFullscreen>,
         Has<weld_window::WindowInSoloFrame>,
         Option<&'static weld_window::WindowGroupHeader>,
+        Option<&'static WindowResizeEdges>,
     ),
     With<ManagedWindow>,
 >;
 
 impl FrameStyles<'_, '_> {
     fn requested_border(&self, window: Entity) -> BorderStyle {
-        let (floating, style, _, _, _) = self
+        let (floating, style, _, _, _, _) = self
             .windows
             .get(window)
-            .unwrap_or((false, None, false, false, None));
+            .unwrap_or((false, None, false, false, None, None));
         FrameGeometry::new(&self.settings, floating, style.copied()).border
     }
     fn default_border(&self, window: Entity) -> BorderStyle {
         if self
             .windows
             .get(window)
-            .is_ok_and(|(floating, _, _, _, _)| floating)
+            .is_ok_and(|(floating, _, _, _, _, _)| floating)
         {
             self.settings.floating
         } else {
             self.settings.tiled
         }
     }
+    fn resize_edges(&self, window: Entity) -> WindowResizeEdges {
+        self.windows
+            .get(window)
+            .ok()
+            .and_then(|(_, _, _, _, _, edges)| edges.copied())
+            .unwrap_or_else(WindowResizeEdges::all)
+    }
     fn geometry(&self, window: Entity) -> FrameGeometry {
-        let (floating, style, fullscreen, sole_tile, group_header) = self
+        let (floating, style, fullscreen, sole_tile, group_header, _) = self
             .windows
             .get(window)
-            .unwrap_or((false, None, false, false, None));
+            .unwrap_or((false, None, false, false, None, None));
         let mut geometry = FrameGeometry::new(
             &self.settings,
             floating,
@@ -226,7 +234,7 @@ impl Plugin for SsdPlugin {
             )
             .add_systems(
                 PreUpdate,
-                sync_focus_style.in_set(WindowSystems::UiReconcile),
+                (sync_focus_style, sync_resize_handles).in_set(WindowSystems::UiReconcile),
             )
             .add_systems(PreUpdate, vacant::sync.in_set(WindowSystems::UiReconcile))
             .add_systems(
@@ -235,7 +243,7 @@ impl Plugin for SsdPlugin {
             )
             .add_systems(
                 PreUpdate,
-                sync_focus_style.in_set(WindowSystems::FinalReconcile),
+                (sync_focus_style, sync_resize_handles).in_set(WindowSystems::FinalReconcile),
             )
             .add_systems(
                 PreUpdate,
@@ -689,6 +697,39 @@ fn sync_focus_style(
     }
 }
 
+fn sync_resize_handles(
+    roots: Query<(&WindowProjection, &FrameGeometry, &Children), With<SsdPresentation>>,
+    edges: Query<&WindowResizeEdges>,
+    mut handles: Query<(&WindowResizeHandle, &mut Node)>,
+    mut redraw: bevy::ecs::message::MessageWriter<RequestRedraw>,
+) {
+    let mut changed = false;
+    for (projection, geometry, children) in &roots {
+        let allowed = edges
+            .get(projection.window())
+            .copied()
+            .unwrap_or_else(|_| WindowResizeEdges::all());
+        let border_allows = geometry.joined_top || geometry.border != BorderStyle::None;
+        for &child in children.iter() {
+            let Ok((handle, mut node)) = handles.get_mut(child) else {
+                continue;
+            };
+            let display = if border_allows && allowed.contains(handle.0) {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            if node.display != display {
+                node.display = display;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        redraw.write(RequestRedraw);
+    }
+}
+
 #[derive(Component, Clone, Copy, Debug, Eq, PartialEq)]
 enum SsdContent {
     Surface(SurfaceId),
@@ -703,13 +744,19 @@ fn spawn_ssd_scene(
     window: Entity,
     styles: &FrameStyles,
 ) -> Entity {
+    let edges = styles.resize_edges(window);
     let root = match content {
-        SsdContent::External(_) => commands.spawn_scene(window_scene(bsn_list! {}, style)).id(),
-        SsdContent::Surface(surface) => commands.spawn_scene(scene(surface, style)).id(),
+        SsdContent::External(_) => {
+            commands
+                .spawn_scene(window_scene(bsn_list! {}, style, edges))
+                .id()
+        }
+        SsdContent::Surface(surface) => commands.spawn_scene(scene(surface, style, edges)).id(),
         SsdContent::Vacant => commands
             .spawn_scene(vacant::scene(
                 window,
                 style,
+                edges,
                 &styles.settings,
                 styles.persistent_windows.get(window).ok(),
             ))
@@ -719,7 +766,7 @@ fn spawn_ssd_scene(
     root
 }
 
-fn scene(surface: SurfaceId, style: FrameGeometry) -> impl Scene {
+fn scene(surface: SurfaceId, style: FrameGeometry, edges: WindowResizeEdges) -> impl Scene {
     let content = surface_content_with_node(
         surface,
         SurfaceView::WindowGeometry,
@@ -729,18 +776,25 @@ fn scene(surface: SurfaceId, style: FrameGeometry) -> impl Scene {
             ..Default::default()
         },
     );
-    window_scene(content, style)
+    window_scene(content, style, edges)
 }
 
-fn window_scene(content: impl SceneList, style: FrameGeometry) -> impl Scene {
+fn window_scene(
+    content: impl SceneList,
+    style: FrameGeometry,
+    edges: WindowResizeEdges,
+) -> impl Scene {
     // The header crops this backing to its row. Extra height keeps its bottom
     // antialias fringe past the join and preserves tall outer corner radii.
     let header_backdrop_height = (style.header() + 1.0).max(2.0 * style.inner_radius());
-    let resize_handles = resize_handles(if style.joined_top {
-        BorderStyle::Pixel(0)
-    } else {
-        style.border
-    });
+    let resize_handles = resize_handles(
+        if style.joined_top {
+            BorderStyle::Pixel(0)
+        } else {
+            style.border
+        },
+        edges,
+    );
     bsn! {
         #FrameRoot
         BorderUnderlap(#Body)
@@ -826,12 +880,12 @@ fn window_scene(content: impl SceneList, style: FrameGeometry) -> impl Scene {
     }
 }
 
-fn resize_handles(border: BorderStyle) -> impl SceneList {
+fn resize_handles(border: BorderStyle, edges: WindowResizeEdges) -> impl SceneList {
     // Reach from the padding-box edge through the entire visible border.
     let extent = RESIZE_GRAB_EXTENT.max(border.width());
     let inset = -extent;
     let handle = |edge, mut node: Node| {
-        if border == BorderStyle::None {
+        if border == BorderStyle::None || !edges.contains(edge) {
             node.display = Display::None;
         }
         resize_handle(edge, node)

@@ -8,9 +8,10 @@ use bevy::{
         component::Component,
         entity::Entity,
         message::MessageWriter,
-        query::QueryData,
+        query::{QueryData, Without},
         system::{Commands, Query, Res, ResMut},
     },
+    math::Vec2,
     picking::Pickable,
     prelude::{
         BorderColor, BorderRadius, BoxShadow, GlobalZIndex, Node, Overflow, PositionType, Scene,
@@ -20,11 +21,11 @@ use bevy::{
     window::RequestRedraw,
 };
 use std::collections::HashMap;
-use weld_app::border::BorderUnderlap;
+use weld_app::{border::BorderUnderlap, surface::ToplevelResizeEdge};
 use weld_ssd::{FrameColors, SsdSettings};
 use weld_ssd_config::BorderStyle;
 use weld_tile::{TileGeometry, TileHeaders, TilePresentationMetrics};
-use weld_window::WindowGeometry;
+use weld_window::{WindowGeometry, WindowResizeAnchor, WindowResizeHandle};
 
 pub(super) fn publish_metrics(
     style: Res<SsdSettings>,
@@ -99,6 +100,68 @@ fn scene(frame: GroupFrame) -> impl Scene {
     }
 }
 
+#[derive(Component, Clone, PartialEq)]
+pub(super) struct GroupResizeHandle {
+    container: Entity,
+    edge: ToplevelResizeEdge,
+    window: Entity,
+    geometry: WindowGeometry,
+    camera: Entity,
+}
+
+fn handle_key(container: Entity, edge: ToplevelResizeEdge) -> (Entity, u8) {
+    let slot = match edge {
+        ToplevelResizeEdge::Top => 0,
+        ToplevelResizeEdge::Bottom => 1,
+        ToplevelResizeEdge::Left => 2,
+        ToplevelResizeEdge::Right => 3,
+        ToplevelResizeEdge::TopLeft => 4,
+        ToplevelResizeEdge::TopRight => 5,
+        ToplevelResizeEdge::BottomLeft => 6,
+        ToplevelResizeEdge::BottomRight => 7,
+    };
+    (container, slot)
+}
+
+fn handle_node(geometry: WindowGeometry) -> Node {
+    Node {
+        position_type: PositionType::Absolute,
+        left: px(geometry.position.x),
+        top: px(geometry.position.y),
+        width: px(geometry.size.x),
+        height: px(geometry.size.y),
+        ..Default::default()
+    }
+}
+
+fn handle_scene(handle: GroupResizeHandle) -> impl Scene {
+    let node = handle_node(handle.geometry);
+    let edge = handle.edge;
+    let anchor = WindowResizeAnchor {
+        window: handle.window,
+        anchor: handle.container,
+    };
+    let camera = handle.camera;
+    bsn! {
+        template(move |_| Ok(node.clone()))
+        template(move |_| Ok(handle.clone()))
+        template(move |_| Ok(WindowResizeHandle(edge)))
+        template(move |_| Ok(anchor))
+        template(move |_| Ok(UiTargetCamera(camera)))
+        GlobalZIndex(weld_app::layer::WINDOW_Z_INDEX_MIN)
+    }
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(super) struct ResizeHandleView {
+    entity: Entity,
+    handle: &'static mut GroupResizeHandle,
+    node: &'static mut Node,
+    anchor: &'static mut WindowResizeAnchor,
+    camera: &'static mut UiTargetCamera,
+}
+
 #[derive(QueryData)]
 #[query_data(mutable)]
 pub(super) struct FrameView {
@@ -115,7 +178,8 @@ pub(super) fn reconcile(
     mut commands: Commands,
     tree: HeaderTree,
     containers: Query<(Entity, &TileHeaders, &TileGeometry)>,
-    mut views: Query<FrameView>,
+    mut views: Query<FrameView, Without<GroupResizeHandle>>,
+    mut handle_views: Query<ResizeHandleView, Without<GroupFrame>>,
     mut invalidations: Invalidations,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -127,6 +191,7 @@ pub(super) fn reconcile(
         return;
     }
     let mut desired = HashMap::new();
+    let mut desired_handles = HashMap::new();
     for (container, headers, geometry) in &containers {
         if headers.0.is_empty() || tree.in_group(container) {
             continue;
@@ -135,6 +200,14 @@ pub(super) fn reconcile(
             continue;
         };
         let edge_to_edge = tree.edge_to_edge(container);
+        let width = if edge_to_edge {
+            0.0
+        } else {
+            tree.style
+                .tiled
+                .width()
+                .min(geometry.0.size.min_element() * 0.5)
+        };
         desired.insert(
             container,
             GroupFrame {
@@ -142,14 +215,7 @@ pub(super) fn reconcile(
                 geometry: geometry.0,
                 camera,
                 colors: tree.colors(container, tree.contains_focus(container), false),
-                width: if edge_to_edge {
-                    0.0
-                } else {
-                    tree.style
-                        .tiled
-                        .width()
-                        .min(geometry.0.size.min_element() * 0.5)
-                },
+                width,
                 radius: if edge_to_edge {
                     0.0
                 } else {
@@ -159,6 +225,79 @@ pub(super) fn reconcile(
                 edge_to_edge,
             },
         );
+        if let Some(window) = tree.leaf(container) {
+            let edges = weld_tile::container_resize_edges(container, &tree.parents, &tree.containers);
+            let extent = weld_ssd::RESIZE_GRAB_EXTENT.max(width);
+            let left_x = geometry.0.position.x;
+            let top_y = geometry.0.position.y;
+            let frame_w = geometry.0.size.x;
+            let header_top = top_y + width;
+            let header_bottom = headers
+                .0
+                .iter()
+                .map(|header| header.geometry.position.y + header.geometry.size.y)
+                .fold(header_top, f32::max);
+            let header_height = (header_bottom - header_top).max(0.0);
+            let mut push_handle = |edge, rect: WindowGeometry| {
+                if rect.size.x > 0.0 && rect.size.y > 0.0 {
+                    desired_handles.insert(
+                        handle_key(container, edge),
+                        GroupResizeHandle {
+                            container,
+                            edge,
+                            window,
+                            geometry: rect,
+                            camera,
+                        },
+                    );
+                }
+            };
+            if edges.top {
+                push_handle(
+                    ToplevelResizeEdge::Top,
+                    WindowGeometry {
+                        position: Vec2::new(left_x + width, header_top - extent),
+                        size: Vec2::new((frame_w - 2.0 * width).max(0.0), extent),
+                    },
+                );
+                if edges.left {
+                    push_handle(
+                        ToplevelResizeEdge::TopLeft,
+                        WindowGeometry {
+                            position: Vec2::new(left_x + width - extent, header_top - extent),
+                            size: Vec2::splat(extent),
+                        },
+                    );
+                }
+                if edges.right {
+                    push_handle(
+                        ToplevelResizeEdge::TopRight,
+                        WindowGeometry {
+                            position: Vec2::new(left_x + frame_w - width, header_top - extent),
+                            size: Vec2::splat(extent),
+                        },
+                    );
+                }
+            }
+            if edges.left && header_height > 0.0 {
+                push_handle(
+                    ToplevelResizeEdge::Left,
+                    WindowGeometry {
+                        position: Vec2::new(left_x + width - extent, header_top),
+                        size: Vec2::new(extent, header_height),
+                    },
+                );
+            }
+            if edges.right && header_height > 0.0 {
+                push_handle(
+                    ToplevelResizeEdge::Right,
+                    WindowGeometry {
+                        position: Vec2::new(left_x + frame_w - width, header_top),
+                        size: Vec2::new(extent, header_height),
+                    },
+                );
+            }
+        }
     }
     for mut view in &mut views {
         let Some(next) = desired.remove(&view.frame.container) else {
@@ -194,6 +333,39 @@ pub(super) fn reconcile(
     }
     for frame in desired.into_values() {
         commands.spawn_scene(scene(frame));
+        redraw.write(RequestRedraw);
+    }
+    for mut view in &mut handle_views {
+        let Some(next) =
+            desired_handles.remove(&handle_key(view.handle.container, view.handle.edge))
+        else {
+            commands.entity(view.entity).despawn();
+            redraw.write(RequestRedraw);
+            continue;
+        };
+        if *view.handle == next {
+            continue;
+        }
+        let next_node = handle_node(next.geometry);
+        if *view.node != next_node {
+            *view.node = next_node;
+        }
+        let next_anchor = WindowResizeAnchor {
+            window: next.window,
+            anchor: next.container,
+        };
+        if *view.anchor != next_anchor {
+            *view.anchor = next_anchor;
+        }
+        let next_camera = UiTargetCamera(next.camera);
+        if *view.camera != next_camera {
+            *view.camera = next_camera;
+        }
+        *view.handle = next;
+        redraw.write(RequestRedraw);
+    }
+    for handle in desired_handles.into_values() {
+        commands.spawn_scene(handle_scene(handle));
         redraw.write(RequestRedraw);
     }
 }
