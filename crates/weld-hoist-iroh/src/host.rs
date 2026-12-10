@@ -17,8 +17,9 @@ use anyhow::{Context, Result, bail};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey, Watcher,
     dns::{DnsProtocol, DnsResolver},
-    endpoint::{PortmapperConfig, presets},
+    endpoint::{PortmapperConfig, QuicTransportConfig, presets},
 };
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::sync::mpsc;
 use weld_hoist_core::session::server::SessionRuntime;
@@ -32,6 +33,8 @@ use crate::{
 
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 const N0_ONLINE_WAIT: Duration = Duration::from_secs(30);
+const N0_PATH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
+const N0_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 #[path = "host_tests.rs"]
@@ -878,7 +881,12 @@ async fn run_host(
     let _link_tasks = links.as_ref().map(|links| links.serve(listener));
     let mut endpoint = match network {
         IrohNetwork::Direct => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
-        IrohNetwork::N0 => Endpoint::builder(presets::N0),
+        IrohNetwork::N0 => Endpoint::builder(presets::N0).transport_config(
+            QuicTransportConfig::builder()
+                .default_path_keep_alive_interval(N0_PATH_KEEP_ALIVE_INTERVAL)
+                .default_path_max_idle_timeout(N0_PATH_MAX_IDLE_TIMEOUT)
+                .build(),
+        ),
         IrohNetwork::Adb => Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
             .clear_relay_transports()
@@ -920,6 +928,19 @@ async fn run_host(
         .bind()
         .await
         .map_err(anyhow::Error::from)?;
+    if network == IrohNetwork::N0 {
+        match MdnsAddressLookup::builder().build(endpoint.id()) {
+            Ok(mdns) => {
+                if let Ok(lookup) = endpoint.address_lookup() {
+                    lookup.add(mdns);
+                    tracing::debug!(endpoint_id = %endpoint.id(), "mDNS local address lookup enabled");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "mDNS local address lookup unavailable; continuing with N0 discovery");
+            }
+        }
+    }
     if network == IrohNetwork::N0 && wait_online {
         tokio::time::timeout(N0_ONLINE_WAIT, endpoint.online())
             .await

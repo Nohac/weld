@@ -1,5 +1,9 @@
-use crate::{Cause, Endpoint, Event, Observation, Operation, Report, ReportBundle, Stage};
+use crate::{Cause, Endpoint, Event, Observation, Operation, PathKind, Report, ReportBundle, Stage};
 use std::fmt::Write;
+
+const INITIAL_RELAY_WARN_US: u64 = 3_000_000;
+const RELAY_ONLY_MIN_DURATION_US: u64 = 2_000_000;
+const PATH_CHURN_MIN_SWITCHES: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Confidence {
@@ -95,9 +99,47 @@ fn analyze(report: &Report, result: &mut Explanation) {
     let mut network_baseline = None;
     let mut reported_network = false;
     let mut reported_stages = Vec::new();
+    let mut seen_direct: Option<(u64, u64)> = None;
+    let mut initial_relay: Option<(u64, u64)> = None;
+    let mut relay_fallback: Option<(u64, u64)> = None;
+    let mut relay_upgrade: Option<(u64, u64, u64)> = None;
+    let mut path_events: Vec<u64> = Vec::new();
+    let mut saw_traffic = false;
+    let mut last_elapsed_us = 0u64;
     for event in &report.events {
+        last_elapsed_us = last_elapsed_us.max(event.elapsed_us);
         match event.observation {
+            Observation::Path(kind) => {
+                path_events.push(event.sequence);
+                match kind {
+                    PathKind::Ipv4 | PathKind::Ipv6 | PathKind::Adb => {
+                        if seen_direct.is_none() {
+                            if let Some((relay_seq, relay_at)) = initial_relay {
+                                relay_upgrade = Some((
+                                    relay_seq,
+                                    event.sequence,
+                                    event.elapsed_us.saturating_sub(relay_at),
+                                ));
+                            }
+                            seen_direct = Some((event.sequence, event.elapsed_us));
+                        }
+                    }
+                    PathKind::Relay => {
+                        if let Some((direct_seq, _)) = seen_direct {
+                            if relay_fallback.is_none() {
+                                relay_fallback = Some((direct_seq, event.sequence));
+                            }
+                        } else if initial_relay.is_none() {
+                            initial_relay = Some((event.sequence, event.elapsed_us));
+                        }
+                    }
+                    PathKind::Other | PathKind::Unavailable => {}
+                }
+            }
             Observation::Network(sample) => {
+                if sample.sent_bytes > 0 || sample.received_bytes > 0 {
+                    saw_traffic = true;
+                }
                 if let Some(previous) = network_baseline {
                     let previous: crate::NetworkSample = previous;
                     if previous.epoch == sample.epoch && !reported_network {
@@ -175,6 +217,56 @@ fn analyze(report: &Report, result: &mut Explanation) {
             }
             _ => {}
         }
+    }
+    if let Some((direct_seq, relay_seq)) = relay_fallback {
+        result.findings.push(Finding {
+            endpoint: report.endpoint,
+            confidence: Confidence::Observed,
+            message: "Transport fell back from a direct path to a relay path. Relay routing has higher latency and lower bandwidth, which can stall video delivery.".into(),
+            evidence: vec![direct_seq, relay_seq],
+            next_check: "Check Wi-Fi stability and power-save settings on both devices, and confirm local UDP traffic is not interrupted.",
+        });
+    } else if let Some((relay_seq, relay_at)) = initial_relay {
+        if let Some((relay_seq, direct_seq, duration_us)) = relay_upgrade {
+            if duration_us >= INITIAL_RELAY_WARN_US {
+                result.findings.push(Finding {
+                    endpoint: report.endpoint,
+                    confidence: Confidence::Possible,
+                    message: format!(
+                        "Transport used a relay path for {:.1} s before establishing a direct path.",
+                        duration_us as f64 / 1_000_000.0
+                    ),
+                    evidence: vec![relay_seq, direct_seq],
+                    next_check: "Verify both devices are on the same LAN with mDNS/UDP allowed, or check firewall and NAT rules.",
+                });
+            }
+        } else if saw_traffic || last_elapsed_us.saturating_sub(relay_at) >= RELAY_ONLY_MIN_DURATION_US
+        {
+            result.findings.push(Finding {
+                endpoint: report.endpoint,
+                confidence: Confidence::Observed,
+                message: "Transport stayed on a relay path without establishing a direct path. Relay routing has higher latency and lower bandwidth than a direct LAN/WAN link.".into(),
+                evidence: vec![relay_seq],
+                next_check: "Verify both devices are on the same LAN with mDNS/UDP allowed (not client-isolated Wi-Fi), or check firewall and NAT rules.",
+            });
+        }
+    }
+    let path_switches = path_events.len().saturating_sub(1);
+    if path_switches >= PATH_CHURN_MIN_SWITCHES {
+        let evidence = match (path_events.first(), path_events.last()) {
+            (Some(&first), Some(&last)) if first != last => vec![first, last],
+            (Some(&first), _) => vec![first],
+            _ => Vec::new(),
+        };
+        result.findings.push(Finding {
+            endpoint: report.endpoint,
+            confidence: Confidence::Possible,
+            message: format!(
+                "Transport path changed {path_switches} times during this session. Repeated path switches or idle timeouts can cause multi-second video freezes."
+            ),
+            evidence,
+            next_check: "Check Wi-Fi power-save (on Linux: `iw dev <iface> get power_save`), access-point roaming, or wireless signal stability.",
+        });
     }
 }
 

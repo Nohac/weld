@@ -325,6 +325,16 @@ fn main() -> Result<()> {
                 let bundle = collect_report(&path, id)?;
                 println!("Session {id}");
                 print!("{}", weld_diagnostics::explain(&bundle).render(verbose));
+                for iface in host_wifi_power_save_interfaces() {
+                    println!(
+                        "Host check: Wi-Fi power_save is enabled on {iface}. This frequently causes latency spikes, packet bursts, and path dropouts during streaming."
+                    );
+                    if verbose {
+                        println!(
+                            "  Temporary fix: sudo iw dev {iface} set power_save off\n  Permanent fix (NetworkManager): set wifi.powersave = 2 under [connection] in /etc/NetworkManager/conf.d/wifi-powersave-off.conf"
+                        );
+                    }
+                }
             }
             Diagnostics::Export { id, output } => {
                 let bundle = collect_report(&path, id)?;
@@ -433,4 +443,43 @@ fn collect_report(
         eprintln!("Using previously collected peer evidence.");
     }
     Ok(collection.bundle)
+}
+
+#[cfg(target_os = "linux")]
+fn host_wifi_power_save_interfaces() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    let mut interfaces = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.join("wireless").exists() {
+            continue;
+        }
+        let operstate = std::fs::read_to_string(dir.join("operstate")).unwrap_or_default();
+        if operstate.trim() != "up" {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(output) = std::process::Command::new("iw")
+            .args(["dev", &name, "get", "power_save"])
+            .output()
+        else {
+            continue;
+        };
+        if output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("Power save: on")
+        {
+            interfaces.push(name);
+        }
+    }
+    interfaces.sort();
+    interfaces
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_wifi_power_save_interfaces() -> Vec<String> {
+    Vec::new()
 }

@@ -4,7 +4,9 @@ import android.app.NativeActivity;
 import android.app.AlertDialog;
 import android.content.ClipboardManager;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.widget.Toast;
@@ -24,6 +26,7 @@ public class WeldActivity extends NativeActivity {
     private boolean scanning;
     private boolean backRequested;
     private boolean streaming = true;
+    private WifiManager.MulticastLock multicastLock;
 
     protected boolean startsImmersive() { return true; }
     protected String pairingMessage() {
@@ -77,6 +80,36 @@ public class WeldActivity extends NativeActivity {
         }
         immersive();
         receive(getIntent());
+    }
+
+    @Override public void onStart() {
+        super.onStart();
+        acquireMulticastLock();
+    }
+
+    @Override public void onStop() {
+        releaseMulticastLock();
+        super.onStop();
+    }
+
+    private void acquireMulticastLock() {
+        try {
+            if (multicastLock == null) {
+                WifiManager wifi = (WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wifi == null) return;
+                multicastLock = wifi.createMulticastLock("weld-mdns");
+                multicastLock.setReferenceCounted(false);
+            }
+            if (!multicastLock.isHeld()) multicastLock.acquire();
+        } catch (SecurityException ignored) {
+            multicastLock = null;
+        }
+    }
+
+    private void releaseMulticastLock() {
+        if (multicastLock != null && multicastLock.isHeld()) {
+            try { multicastLock.release(); } catch (RuntimeException ignored) {}
+        }
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {

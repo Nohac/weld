@@ -2,6 +2,7 @@
 //! Sampling holds only a weak connection and never wakes the compositor.
 
 use std::{
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -107,8 +108,26 @@ pub(crate) fn observe(
                 event = events.next() => {
                     let (uncertain, reason) = match event {
                         Some(PathEvent::Selected { id, remote_addr, .. }) => {
-                            tracing::debug!(target: TARGET, %peer, path = ?id, transport = path_kind(&remote_addr), "Iroh transmission path selected");
+                            tracing::debug!(
+                                target: TARGET,
+                                %peer,
+                                path = ?id,
+                                transport = path_kind(&remote_addr),
+                                locality = path_locality(&remote_addr),
+                                "Iroh transmission path selected"
+                            );
                             (true, None)
+                        }
+                        Some(PathEvent::Closed { id, remote_addr, .. }) => {
+                            tracing::debug!(
+                                target: TARGET,
+                                %peer,
+                                path = ?id,
+                                transport = path_kind(&remote_addr),
+                                locality = path_locality(&remote_addr),
+                                "Iroh transmission path closed"
+                            );
+                            (false, None)
                         }
                         Some(PathEvent::Lagged { missed, .. }) => {
                             tracing::debug!(target: TARGET, %peer, missed, "Iroh path events missed; resnapshotting");
@@ -212,7 +231,9 @@ fn snapshot(
         if let Some(reason) = reason {
             tracing::debug!(target: TARGET,
                 peer = %connection.remote_id(), path = ?path.id(),
-                transport = path_kind(path.remote_addr()), rtt_ms = stats.rtt.as_secs_f64() * 1000.0,
+                transport = path_kind(path.remote_addr()),
+                locality = path_locality(path.remote_addr()),
+                rtt_ms = stats.rtt.as_secs_f64() * 1000.0,
                 sent_bytes = stats.udp_tx.bytes, received_bytes = stats.udp_rx.bytes,
                 congestion_window_bytes = stats.cwnd, lost_packets = stats.lost_packets,
                 congestion_events = stats.congestion_events,
@@ -237,6 +258,23 @@ fn path_kind(address: &TransportAddr) -> &'static str {
     match address {
         TransportAddr::Ip(address) if address.is_ipv4() => "ipv4",
         TransportAddr::Ip(_) => "ipv6",
+        TransportAddr::Relay(_) => "relay",
+        TransportAddr::Custom(address) if address.id() == crate::adb::TRANSPORT_ID => "adb",
+        _ => "other",
+    }
+}
+
+fn path_locality(address: &TransportAddr) -> &'static str {
+    match address {
+        TransportAddr::Ip(socket) => match socket.ip() {
+            IpAddr::V4(ip) if ip.is_loopback() || ip.is_private() || ip.is_link_local() => "lan",
+            IpAddr::V6(ip)
+                if ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() =>
+            {
+                "lan"
+            }
+            _ => "wan",
+        },
         TransportAddr::Relay(_) => "relay",
         TransportAddr::Custom(address) if address.id() == crate::adb::TRANSPORT_ID => "adb",
         _ => "other",

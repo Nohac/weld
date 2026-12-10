@@ -19,6 +19,7 @@ serde_json = "1"
 futures-lite.workspace = true
 iroh.workspace = true
 iroh-base = "1.1"
+iroh-mdns-address-lookup = "0.6.1"
 n0-watcher = "=1.0.0"
 noq-udp = "1.2"
 iroh-tickets.workspace = true
