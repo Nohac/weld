@@ -1,5 +1,8 @@
 //! Decode on demand on the caller's worker, preserving original recording timing.
 
+mod resize;
+
+use self::resize::Sampler;
 use crate::{
     Clip, FrameInfo, RecordedEvent, Region,
     annotations::{Annotations, Gutter, TextRenderer},
@@ -443,6 +446,7 @@ fn render(
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
+    let sampler = Sampler::new(&clip.info, crop, tile_w, tile_h);
     decode(
         clip,
         &selections.iter().map(|selection| selection.index).collect(),
@@ -463,26 +467,16 @@ fn render(
                 rgba.width() >= clip.info.width && rgba.height() >= clip.info.height,
                 "decoded frame is smaller than the recorded visible extent"
             );
-            let sx = clip.info.width as f32 / clip.info.region.width;
-            let sy = clip.info.height as f32 / clip.info.region.height;
-            for tile in tiles
+            // Static intervals can select a single decoded frame many times.
+            let destinations = tiles
                 .iter()
-                .filter(|tile| tile.frame.index as usize == index)
-            {
-                for y in 0..tile.height {
-                    let py = ((crop.y + (y as f32 + 0.5) * crop.height / tile.height as f32) * sy)
-                        .floor() as u32;
-                    for x in 0..tile.width {
-                        let px = ((crop.x + (x as f32 + 0.5) * crop.width / tile.width as f32) * sx)
-                            .floor() as u32;
-                        let src = py.min(clip.info.height - 1) as usize * rgba.stride(0)
-                            + px.min(clip.info.width - 1) as usize * 4;
-                        let dst =
-                            ((tile.y + y) as usize * width as usize + (tile.x + x) as usize) * 4;
-                        pixels[dst..dst + 4].copy_from_slice(&rgba.data(0)[src..src + 4]);
-                    }
+                .filter(|tile| tile.frame.index as usize == index);
+            sampler.render(rgba.data(0), rgba.stride(0), |y, row| {
+                for tile in destinations.clone() {
+                    let start = ((tile.y as usize + y) * width as usize + tile.x as usize) * 4;
+                    pixels[start..start + row.len()].copy_from_slice(row);
                 }
-            }
+            });
             Ok(())
         },
     )?;

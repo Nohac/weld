@@ -223,10 +223,47 @@ fn av1_and_h264_recordings_can_be_scrubbed_cropped_and_remuxed() -> Result<()> {
         );
         clip.audio.clear();
         clip.info.include_audio = false;
-        // Hardware codecs can pad their coded raster. Inspection and export
-        // retain the smaller visible extent independently of that allocation.
         let full = weld_recording::frame(&clip, FrameOptions::default(), || Ok(()))?;
         let full = png_pixels(&full.png_base64)?;
+        // A fourfold reduction must retain thin features anywhere in each
+        // source block, including when two tiles select the same frame.
+        let reduced = weld_recording::sheet(
+            &clip,
+            SheetOptions {
+                events: None,
+                labels: false,
+                captions: Vec::new(),
+                start_ms: Some(0),
+                end_ms: Some(0),
+                frames: 2,
+                width: 80,
+                height: 24,
+                region: None,
+            },
+            || Ok(()),
+        )?;
+        let pixels = png_pixels(&reduced.png_base64)?;
+        for (y, row) in pixels.as_chunks::<{ 80 * 4 }>().0.iter().enumerate() {
+            let (left, right) = row.split_at(40 * 4);
+            assert_eq!(left, right);
+            for (x, pixel) in left.as_chunks::<4>().0.iter().enumerate() {
+                let mut sums = [0_u32; 4];
+                for source_row in &full.as_chunks::<{ 160 * 4 }>().0[y * 4..y * 4 + 4] {
+                    for source in &source_row.as_chunks::<4>().0[x * 4..x * 4 + 4] {
+                        for (sum, value) in sums.iter_mut().zip(source) {
+                            *sum += u32::from(*value);
+                        }
+                    }
+                }
+                assert_eq!(
+                    *pixel,
+                    sums.map(|sum| ((sum + 8) / 16) as u8),
+                    "{codec:?} tile at ({x}, {y})"
+                );
+            }
+        }
+        // Hardware codecs can pad their coded raster. Inspection and export
+        // retain the smaller visible extent independently of that allocation.
         clip.info.width = 120;
         clip.info.height = 80;
         clip.info.region.width = 120.;
