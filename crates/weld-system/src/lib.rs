@@ -1,5 +1,7 @@
 //! Process-wide admission for native resources shared by audio and rendering.
 
+pub mod packet;
+
 use anyhow::{Context, Result, ensure};
 use rustix::process::{Resource, getrlimit};
 use std::{fs, sync::Mutex};

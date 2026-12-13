@@ -22,3 +22,4 @@ weld-hoist-encoded = { workspace = true, features = ["native"] }
 weld-hoist-protocol.workspace = true
 weld-media = { workspace = true, features = ["serde"] }
 weld-media-shm.workspace = true
+weld-system.workspace = true

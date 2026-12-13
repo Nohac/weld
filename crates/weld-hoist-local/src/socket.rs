@@ -1,8 +1,6 @@
 use std::{
     collections::VecDeque,
     fmt,
-    io::{IoSlice, IoSliceMut},
-    mem::MaybeUninit,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -14,15 +12,14 @@ use rustix::{
     event::{EventfdFlags, epoll, eventfd},
     io::{Errno, ioctl_fionbio},
     net::{
-        AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags,
-        SocketType, accept_with, bind, connect, listen, recvmsg, sendmsg, socket_with, socketpair,
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, accept_with, bind, connect, listen,
+        socket_with, socketpair,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 const MAX_PACKET_BYTES: usize = 192 * 1024;
-const MAX_PACKET_FDS: usize = 16;
+const MAX_PACKET_FDS: usize = weld_system::packet::MAX_DESCRIPTORS;
 const MAX_QUEUED_PACKETS: usize = 256;
 const MAX_QUEUED_FILE_DESCRIPTORS: usize = 128;
 const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
@@ -613,25 +610,8 @@ impl LocalPacketConnection {
         let mut state = self.state();
         let mut status = FlushStatus::default();
         while let Some(packet) = state.outgoing.front() {
-            let borrowed = packet
-                .file_descriptors
-                .iter()
-                .map(AsFd::as_fd)
-                .collect::<Vec<_>>();
-            let mut control_space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_PACKET_FDS))];
-            let mut control = SendAncillaryBuffer::new(&mut control_space);
-            if !borrowed.is_empty() && !control.push(SendAncillaryMessage::ScmRights(&borrowed)) {
-                return Err(TransportError::TooManyFileDescriptors {
-                    count: borrowed.len(),
-                });
-            }
-            match sendmsg(
-                &self.0.socket,
-                &[IoSlice::new(&packet.bytes)],
-                &mut control,
-                SendFlags::NOSIGNAL,
-            ) {
+            match weld_system::packet::send(&self.0.socket, &packet.bytes, &packet.file_descriptors)
+            {
                 Ok(sent) if sent == packet.bytes.len() => {
                     let descriptors = packet.file_descriptors.len();
                     state.queued_bytes = state.queued_bytes.saturating_sub(packet.charge_bytes);
@@ -662,49 +642,23 @@ impl LocalPacketConnection {
             && state.received_file_descriptors <= RECEIVE_FD_HEADROOM
         {
             let mut bytes = std::mem::take(&mut state.receive_scratch);
-            let mut control_space =
-                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_PACKET_FDS))];
-            let mut control = RecvAncillaryBuffer::new(&mut control_space);
-            let received = {
-                let mut iov = [IoSliceMut::new(&mut bytes)];
-                recvmsg(
-                    &self.0.socket,
-                    &mut iov,
-                    &mut control,
-                    RecvFlags::CMSG_CLOEXEC,
-                )
-            };
-            let received = match received {
+            let received = weld_system::packet::receive(&self.0.socket, &mut bytes);
+            let (length, file_descriptors) = match received {
                 Ok(received) => received,
                 Err(Errno::AGAIN) => {
                     state.receive_scratch = bytes;
                     break;
                 }
-                Err(error) => {
-                    state.receive_scratch = bytes;
-                    return Err(error.into());
-                }
+                Err(Errno::MSGSIZE) => return Err(TransportError::TruncatedPacket),
+                Err(error) => return Err(error.into()),
             };
-            if received.bytes == 0 {
+            if length == 0 {
                 state.receive_scratch = bytes;
                 state.disconnected = true;
                 break;
             }
-            if received
-                .flags
-                .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
-            {
-                state.receive_scratch = bytes;
-                return Err(TransportError::TruncatedPacket);
-            }
-            let packet_bytes = bytes[..received.bytes].to_vec();
+            let packet_bytes = bytes[..length].to_vec();
             state.receive_scratch = bytes;
-            let mut file_descriptors = Vec::new();
-            for message in control.drain() {
-                if let RecvAncillaryMessage::ScmRights(rights) = message {
-                    file_descriptors.extend(rights);
-                }
-            }
             validate_packet(&packet_bytes, &file_descriptors)?;
             state.received_file_descriptors += file_descriptors.len();
             state.received.push_back(LocalPacket {
