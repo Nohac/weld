@@ -35,15 +35,21 @@ A live failing session continued composing/submitting frames and receiving
 vblank completions. Waybar and the wallpaper process remained alive; launching
 Kitty produced a focused, visible window with correct output-scale geometry.
 Both output captures were entirely black, placing the missing content upstream
-of physical scanout. The precise composition failure remains unresolved.
+of physical scanout.
 
-`scripts/run-weld-drm` now enables bounded `weld_render_state` diagnostics to
-correlate main-world cameras, extracted/prepared views, target attachments,
-pipeline readiness, 2D schedule visits and command buffers before submission.
-These observations describe renderer state and execution; capture establishes
-the resulting pixels. Preserve `target/validation/weld-drm.log` on recurrence.
-The added hooks passed a live nested capture/clipboard run and a report-rate
-regression; reproduction under DRM is still needed to identify the failure.
+On 2026-12-13 a GPU regression reproduced persistent black output by advancing
+policy with the fixed clock running while the second render waited. Bevy had
+loaded its embedded shaders, but the main world's message cleanup discarded
+their notifications before extraction. Later frames could never build the
+output pipeline. Weld now ages shader messages after render extraction.
+The regression checks that three rotating BGRA targets at 1.25 scale display
+the client and stop requesting pipeline preparation.
+
+The failed login had no retained renderer log, so the link to that specific
+session remains an inference. For a dedicated DRM test, capture stdout with
+`RUST_LOG=info,weld_render_state=debug` to inspect cameras, attachments,
+pipeline readiness and render graph execution. This trace disables native
+retained replay. Preserve the log across login attempts.
 
 ### Rare apparent missing keyboard input in Foot (2026-10-04)
 

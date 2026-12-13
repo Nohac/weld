@@ -15,7 +15,7 @@ use bevy::{
         change_detection::{DetectChanges, Tick},
         component::{Component, Components},
         entity::Entity,
-        message::{MessageCursor, Messages},
+        message::{MessageCursor, MessageRegistry, Messages},
         query::{Changed, Has, Or, QueryState, With, Without},
         resource::{IsResource, Resource},
         schedule::{
@@ -516,8 +516,19 @@ pub(crate) fn watch_asset<A: Asset>(app: &mut App) {
     app.add_systems(CheckUiChanges, detect_assets::<A>);
 }
 
-/// Preserve UI draw batches across content-only frames, rebuilding them with the scene.
-pub(crate) fn configure_batch_cleanup(app: &mut App) -> Result<()> {
+/// Match cleanup to the host's independent policy and rendering schedules.
+pub(crate) fn configure_render_lifetimes(app: &mut App) -> Result<()> {
+    // A delayed page flip can allow several main updates between extractions.
+    // Bevy's pipeline cache reads shader changes during extraction. Losing an
+    // Added event here can leave the output blit waiting for its shader forever.
+    // Keep the existing queue and move its maintenance to RenderApp updates.
+    let world = app.world_mut();
+    let shaders = world
+        .remove_resource::<Messages<AssetEvent<Shader>>>()
+        .context("missing shader asset messages")?;
+    MessageRegistry::deregister_messages::<AssetEvent<Shader>>(world);
+    world.insert_resource(shaders);
+
     let render = app
         .get_sub_app_mut(RenderApp)
         .context("UI batch retention requires RenderApp")?;
@@ -1079,6 +1090,10 @@ pub(crate) fn render_with_main_check(
         FrameExecution::Reuse if try_replay_prepared_ui(app) => RenderPassOutcome::NativeReplayed,
         FrameExecution::Reuse | FrameExecution::Rebuild => {
             app.update_sub_app_by_label(RenderApp);
+            // Native replay skips extraction and must leave these messages intact.
+            app.world_mut()
+                .resource_mut::<Messages<AssetEvent<Shader>>>()
+                .update();
             if app
                 .sub_app(RenderApp)
                 .world()

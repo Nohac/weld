@@ -1342,6 +1342,12 @@ still invalidate the cache. Bevy's propagation intermediates are filtered in
 favor of their final computed components. Native image-registry no-ops preserve
 change ticks, and stable surface material handles preserve their component ticks.
 
+Shader asset messages age only when Bevy's render sub-app runs. A physical
+page flip can delay extraction across multiple policy updates. The pipeline
+cache reads shader additions, changes and removals during extraction, so the
+queue must survive those updates and native replay. Invalidating the UI cache
+alone cannot restore a missed shader addition.
+
 Scene changes select full extraction and preparation, with a subsequent settling
 frame for render assets. Border-color-only changes prepare once: their colors
 are extracted directly into vertices and introduce no assets to settle.

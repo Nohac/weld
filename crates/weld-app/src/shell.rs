@@ -519,7 +519,7 @@ impl AppShell {
 
         app.finish();
         app.cleanup();
-        crate::retained_ui::configure_batch_cleanup(&mut app)?;
+        crate::retained_ui::configure_render_lifetimes(&mut app)?;
         app.get_sub_app(RenderApp).context(
             "Bevy RenderPlugin did not create the non-pipelined RenderApp required by Weld",
         )?;

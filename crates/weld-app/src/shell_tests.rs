@@ -1,8 +1,11 @@
+use std::time::Duration;
+
 use bevy::{
     prelude::{
         BackgroundColor, BorderColor, BorderRadius, ChildOf, Color, PositionType, UiRect, px,
     },
     text::TextFont,
+    time::TimeUpdateStrategy,
     ui::{Node, UiTargetCamera, widget::Text},
 };
 use weld_client::{
@@ -666,4 +669,73 @@ fn shell_sync_state_tracks_presentation_checks_wakes_and_settlement() {
     ));
     assert!(sync.take_settlement().needs_follow_up());
     assert!(!sync.take_settlement().needs_follow_up());
+}
+
+#[test]
+fn startup_shader_events_survive_policy_updates_between_physical_frames() {
+    let extent = Extent::new(160, 100);
+    let output = OutputConfiguration::new(
+        PRIMARY_OUTPUT_ID,
+        extent,
+        OutputScale::new(1.25).expect("valid scale"),
+        LogicalPoint::ZERO,
+        true,
+        None,
+    )
+    .expect("valid output");
+    let (mut shell, _, device, queue) =
+        crate::benchmark::rendering_shell_with_outputs(vec![output], |_| {}).expect("GPU shell");
+    let targets = [0, 1, 2].map(|_| {
+        super::OwnedCompositionTarget::new(&device, extent, wgpu::TextureFormat::Bgra8UnormSrgb)
+    });
+    shell
+        .app
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            20,
+        )));
+    let mut frames = Vec::new();
+    let surface = SurfaceId::for_test(42);
+    for tick in 0..9 {
+        if tick == 1 {
+            // Render startup requests embedded shaders. Advance the fixed clock
+            // beyond Bevy's normal message lifetime before the next extraction,
+            // as when the first modeset delays the page flip.
+            for delayed in 1..=5 {
+                shell.advance_main(delayed * 20);
+            }
+            install_diagnostic_surface(&mut shell, surface, [0, 255, 0, 255]);
+            shell.app.world_mut().spawn((
+                SurfaceNode {
+                    surface,
+                    view: SurfaceView::FullSurface,
+                },
+                Node::default(),
+            ));
+        }
+        let target = &targets[tick as usize % targets.len()];
+        shell.advance_main(if tick == 0 { 0 } else { (tick + 5) * 20 });
+        shell
+            .render_outputs(
+                &[CompositionOutputRequest {
+                    output: PRIMARY_OUTPUT_ID,
+                    destination: CompositionDestination::External(target.target.clone()),
+                }],
+                &mut frames,
+            )
+            .expect("external composition");
+        let settling = shell.take_render_settlement();
+        if tick >= 6 {
+            let pixels =
+                weld_core::renderer::read_owned_frame_rgba(&device, &queue, &target.frame())
+                    .expect("read external image");
+            assert_eq!(&pixels[..4], &[0, 255, 0, 255], "frame {tick}");
+            assert!(
+                frames[0]
+                    .surfaces
+                    .iter()
+                    .any(|sample| sample.surface == surface)
+            );
+            assert!(!settling, "startup pipelines should be ready");
+        }
+    }
 }
