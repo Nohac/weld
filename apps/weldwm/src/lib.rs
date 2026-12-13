@@ -309,11 +309,10 @@ pub fn run(mut arguments: AppArguments) -> Result<()> {
         }
         Some(PendingHoistTransport::IrohDestination { host, ticket }) => {
             let capabilities = required_external_capabilities(&app)?;
-            let media = weld_media_vaapi::probe_vaapi_device(&capabilities.render_node)
-                .map_err(anyhow::Error::new)?;
+            let media = weld_media_process::probe(&capabilities.render_node)?;
             let supported_codecs = [weld_media::VideoCodec::Av1, weld_media::VideoCodec::H264]
                 .into_iter()
-                .filter(|codec| media.supports_decode(*codec))
+                .filter(|codec| media.decode.contains(codec))
                 .collect::<Vec<_>>();
             anyhow::ensure!(
                 !supported_codecs.is_empty(),
@@ -515,13 +514,13 @@ enum MediaOperation {
 }
 
 fn media_supported(
-    media: &weld_media_vaapi::VaapiCapabilities,
+    media: &weld_media_process::Capabilities,
     codec: weld_media::VideoCodec,
     operation: MediaOperation,
 ) -> bool {
     match operation {
-        MediaOperation::Encode => media.supports_encode(codec),
-        MediaOperation::Decode => media.supports_decode(codec),
+        MediaOperation::Encode => media.encode.contains(&codec),
+        MediaOperation::Decode => media.decode.contains(&codec),
     }
 }
 
@@ -532,8 +531,7 @@ fn validate_encoded_capabilities(
 ) -> Result<()> {
     let capabilities =
         capabilities.context("selected Weld GPU cannot import DMA-BUFs for encoded hoisting")?;
-    let media = weld_media_vaapi::probe_vaapi_device(&capabilities.render_node)
-        .map_err(anyhow::Error::new)?;
+    let media = weld_media_process::probe(&capabilities.render_node)?;
     anyhow::ensure!(
         media_supported(&media, codec, operation),
         "{} exposes no hardware {:?} {:?} and VPP path",
@@ -545,6 +543,9 @@ fn validate_encoded_capabilities(
 }
 
 pub fn run_from_env() -> Result<()> {
+    if weld_media_process::dispatch(weld_remote_control::weld_recording::inspect)? {
+        return Ok(());
+    }
     let mut arguments = AppArguments::parse();
     if arguments.legacy_key_repeat.is_none() {
         let environment = match std::env::var("WELD_LEGACY_KEY_REPEAT") {

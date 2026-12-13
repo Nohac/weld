@@ -9824,6 +9824,7 @@ dependencies = [
  "weld-hoist-protocol",
  "weld-media",
  "weld-media-android",
+ "weld-media-process",
  "weld-media-vaapi",
 ]
 
@@ -9965,6 +9966,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "weld-media-process"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures-util",
+ "libc",
+ "rustix 1.1.4",
+ "serde",
+ "tarpc",
+ "tokio",
+ "tokio-serde",
+ "tokio-util",
+ "tracing",
+ "weld-media",
+ "weld-media-shm",
+ "weld-media-vaapi",
+ "weld-system",
+]
+
+[[package]]
 name = "weld-media-shm"
 version = "0.1.0"
 dependencies = [
@@ -10045,6 +10067,7 @@ dependencies = [
  "weld-hoist-encoded",
  "weld-hoist-protocol",
  "weld-media",
+ "weld-media-process",
  "weld-recording",
  "weld-system",
 ]
@@ -10266,6 +10289,7 @@ dependencies = [
  "weld-input",
  "weld-input-config",
  "weld-media",
+ "weld-media-process",
  "weld-media-vaapi",
  "weld-remote-control",
  "weld-remote-control-ui",

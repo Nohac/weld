@@ -4,6 +4,8 @@ use super::{GrantState, RemoteControlClient, ViewPermission};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashMap,
+    fs::File,
+    io::BufReader,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -11,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use weld_recording::{
-    Clip, FrameOptions, IDLE_RETENTION_MS, Image, Info, SheetOptions, Status, Timeline, Video,
-    VideoFile,
+    Clip, FrameOptions, IDLE_RETENTION_MS, Image, Info, Inspection, SheetOptions, Status, Timeline,
+    Video, VideoFile,
 };
 
 const IDLE_LEASE: Duration = Duration::from_millis(IDLE_RETENTION_MS as u64);
@@ -133,6 +135,16 @@ impl Archive {
     }
 }
 
+fn run_inspection(
+    clip: &Clip,
+    request: Inspection,
+    validate: &dyn Fn() -> Result<()>,
+) -> Result<File> {
+    let (manifest, spool) = clip.inspection_files(request)?;
+    validate()?;
+    weld_media_process::inspect(manifest, spool, validate)
+}
+
 impl RemoteControlClient {
     pub fn recording_cursor(&self, id: &str, include_cursor: bool) -> Result<Info> {
         let control = self
@@ -228,12 +240,14 @@ impl RemoteControlClient {
     }
     pub fn recording_frame(&self, id: &str, options: FrameOptions) -> Result<Image> {
         self.inspect_recording(id, |clip, validate| {
-            weld_recording::frame(clip, options, validate)
+            let file = run_inspection(clip, Inspection::Frame(options), validate)?;
+            Ok(serde_json::from_reader(BufReader::new(file))?)
         })
     }
     pub fn recording_sheet(&self, id: &str, options: SheetOptions) -> Result<Image> {
         self.inspect_recording(id, |clip, validate| {
-            weld_recording::sheet(clip, options, validate)
+            let file = run_inspection(clip, Inspection::Sheet(options), validate)?;
+            Ok(serde_json::from_reader(BufReader::new(file))?)
         })
     }
     pub fn recording_video(&self, id: &str, offset: u64) -> Result<Video> {
@@ -243,7 +257,7 @@ impl RemoteControlClient {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("recording export unavailable"))?;
             if cache.is_none() {
-                *cache = Some(weld_recording::video(clip, validate)?);
+                *cache = Some(run_inspection(clip, Inspection::Video, validate)?.into());
             }
             cache
                 .as_ref()

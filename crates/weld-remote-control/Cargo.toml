@@ -21,3 +21,4 @@ tracing.workspace = true
 weld-recording.workspace = true
 weld-hoist-encoded.workspace = true
 weld-media.workspace = true
+weld-media-process.workspace = true

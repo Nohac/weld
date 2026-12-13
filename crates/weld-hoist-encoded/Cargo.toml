@@ -7,7 +7,7 @@ publish.workspace = true
 [features]
 android = ["dep:weld-media-android", "weld-media/decode"]
 native = ["dep:weld-core"]
-vaapi = ["native", "dep:weld-media-vaapi", "dep:rustix"]
+vaapi = ["native", "dep:weld-media-vaapi", "dep:weld-media-process", "dep:rustix"]
 
 [dependencies]
 weld-diagnostics.workspace = true
@@ -19,6 +19,7 @@ weld-core = { workspace = true, optional = true }
 weld-hoist-core.workspace = true
 weld-hoist-protocol.workspace = true
 weld-media.workspace = true
+weld-media-process = { workspace = true, optional = true }
 weld-media-vaapi = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]

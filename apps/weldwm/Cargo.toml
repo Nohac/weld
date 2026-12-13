@@ -49,6 +49,7 @@ weld-hoist-iroh = { workspace = true, features = ["native"] }
 weld-hoist-encoded = { workspace = true, features = ["vaapi"] }
 weld-hoist-local = { workspace = true, features = ["encoded-vaapi"] }
 weld-media.workspace = true
+weld-media-process.workspace = true
 weld-media-vaapi.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

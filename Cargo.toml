@@ -36,6 +36,7 @@ members = [
   "crates/weld-hoist-ui",
   "crates/weld-media",
   "crates/weld-media-android",
+  "crates/weld-media-process",
   "crates/weld-media-shm",
   "crates/weld-media-vaapi",
   "crates/weld-vaapi",
@@ -82,6 +83,7 @@ weld-input = { path = "crates/weld-input" }
 weld-input-config = { path = "crates/weld-input-config" }
 weld-media = { path = "crates/weld-media" }
 weld-media-android = { path = "crates/weld-media-android" }
+weld-media-process = { path = "crates/weld-media-process" }
 weld-media-shm = { path = "crates/weld-media-shm" }
 weld-media-vaapi = { path = "crates/weld-media-vaapi" }
 weld-output = { path = "crates/weld-output" }

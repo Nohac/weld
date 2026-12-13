@@ -46,7 +46,12 @@ pub struct Video {
     pub data_base64: String,
 }
 /// Anonymous Matroska export, read through bounded chunks over the control socket.
-pub struct VideoFile(File);
+pub struct VideoFile(pub(crate) File);
+impl From<File> for VideoFile {
+    fn from(file: File) -> Self {
+        Self(file)
+    }
+}
 impl VideoFile {
     pub fn chunk(&self, offset: u64) -> Result<Video> {
         let total_bytes = self.0.metadata()?.len();

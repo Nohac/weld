@@ -1,0 +1,26 @@
+[package]
+name = "weld-media-process"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+futures-util = "0.3"
+libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+tarpc = { version = "0.38", default-features = false, features = ["tokio1", "serde-transport", "unix"] }
+tokio = { workspace = true, features = ["macros"] }
+tokio-serde = { version = "0.9", features = ["messagepack"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tracing.workspace = true
+weld-media = { workspace = true, features = ["decode", "serde"] }
+weld-media-shm.workspace = true
+weld-media-vaapi.workspace = true
+weld-system.workspace = true
+
+[[test]]
+name = "supervisor"
+harness = false

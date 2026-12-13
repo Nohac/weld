@@ -11,6 +11,7 @@ pub use inspect::{
     EventAnchor, EventSelection, FrameOptions, Image, SheetOptions, Tile, Video, VideoFile, frame,
     sheet, video,
 };
+pub use storage::inspection::{Inspection, inspect};
 pub use storage::{AudioFrame, EncodedFrame, Packet, Timeline};
 
 use anyhow::{Result, ensure};

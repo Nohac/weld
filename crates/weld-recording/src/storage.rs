@@ -1,5 +1,7 @@
 //! Anonymous packet storage written by a bounded worker, never by the host loop.
 
+pub(crate) mod inspection;
+
 use crate::{FrameInfo, RecordedEvent};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
