@@ -26,6 +26,8 @@ The runtime responsibilities are:
 - `weld-system` owns process-wide descriptor admission shared by native launch,
   audio workers, recording, and Vulkan setup. Reservations account for concurrent
   construction and preserve host-servicing headroom under the current soft limit.
+  It also supplies Unix descriptor packet handling for local hoists and private
+  media children.
 
 - Attributed launches split native process/socket ownership from admission policy.
   `weld-core` accepts launch listeners into the existing Smithay display and stamps
@@ -99,8 +101,8 @@ The runtime responsibilities are:
   Cursor-only changes can generate recording frames without changing client revisions.
   The recorder retains bounded input-row acknowledgements on its clock for event
   selection. Optional sheet labels/captions reserve gutters outside image rectangles.
-  Inspection and remuxing run off the native host thread; sparse inspection skips
-  unneeded keyframe ranges. Anonymous Matroska exports are cached for the clip's
+  Inspection and remuxing run in short-lived media children. Sparse inspection
+  skips unneeded keyframe ranges. Anonymous Matroska exports are cached for the clip's
   lease and transferred in bounded chunks. `weld-remote-control` owns the recording
   archive, occupant-scoped View authorization, idle leases and explicit release;
   its host deadlines retire expired or revoked recordings. Completion waits use
@@ -434,13 +436,16 @@ The runtime responsibilities are:
 - `weld-media-shm` owns Linux shared packet storage. The local encoded
   receiver maps size-checked immutable descriptors directly. A separate
   `OutputPool` reserves disjoint ranges for a trusted child, retains retired
-  mappings through the final reader and signals returned capacity. The pool
-  currently runs in tests. Production VA-API still uses in-process threads.
-  See the [media worker plan](media-workers.md).
+  mappings through the final reader and signals returned capacity.
+- `weld-media-process` supervises [Linux media workers](media-workers.md)
+  launched from the running `weldwm` binary. Each encoder backend and each
+  active desktop decode lane owns a child. Probing and recording inspection
+  use short-lived children. Private tarpc requests and descriptor transfers
+  carry buffer registrations, shared output grants and completion metadata.
 - `weld-media-vaapi` owns Linux FFmpeg/VA-API capability discovery and hardware
   media stages behind `weld-media` contracts. FFmpeg and libva types do not
-  cross that boundary. Its native decoder processor runs inside
-  `weld-media::decode::DecodePool`; native encoding remains in this crate.
+  cross that boundary. Desktop decode pool threads supervise children that
+  run the native processor. Standalone clients can use the processor directly.
 - `weld-media-android` owns FFmpeg/NDK decoding to acquired native-image leases.
   Its single-producer target and retained ImageReader ownership are independent
   of Godot, transport and the decoder context lifetime. Both the diagnostic probe
@@ -697,11 +702,11 @@ source client-buffer lease until its matching packet exists without an
 unbounded delayed-frame table. The CBR reservoir controls rate accounting; it
 does not add a software frame queue or frame reordering.
 
-Packed CPU input transfers its existing pixel vector into a read-only FFmpeg
-buffer, uploads through a persistent VA-API frame pool, and maps into the same
-DRM input graph. The mapping retains the uploaded frame through filter use;
-there is no additional CPU staging copy. An encoder worker creates a direct VPP
-context only when source-image diagnostic dumps are enabled.
+Packed CPU input crosses the process boundary in a sealed file. The child
+reads it into a pixel vector, transfers that vector into a read-only FFmpeg
+buffer, uploads through a persistent VA-API frame pool and maps into the same
+DRM input graph. The mapping retains the uploaded frame through filter use.
+An encoder worker creates a direct VPP context only for source-image dumps.
 
 Encoded source admission is paced in `weld-hoist-encoded`, independently of
 local composition and identically for local and Iroh transports. A presenter's

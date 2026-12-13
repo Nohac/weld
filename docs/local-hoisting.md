@@ -73,12 +73,12 @@ codec path:
   `SCM_RIGHTS`; media therefore cannot fill the independent control queue.
 - Both sides exchange and require the exact current pre-1.0 hoist protocol
   revision before accepting the selected surface mode.
-- One capacity-one worker per endpoint owns persistent FFmpeg VA-API sessions
-  for the bootstrap-selected codec. Worker completion wakes calloop through
-  eventfd rather than polling.
+- One capacity-one encoder child per source backend and a bounded pool of
+  destination decoder children own persistent FFmpeg VA-API sessions for the
+  bootstrap-selected codec. Completion and child exit wake calloop.
 - DMA-BUF input remains device resident and its source lease completes after
-  VPP and encoding. Foot's already-normalized SHM pixels are copied once into
-  owned worker input and release immediately after that copy.
+  VPP and encoding. Normalized SHM pixels release their client lease after
+  copying into owned input and reach the encoder child through a sealed file.
 - Each encoded access unit travels in a sealed descriptor. The destination
   verifies the write and size seals and exact payload length, then maps the
   bytes directly for decoder admission. The decoder and VPP produce XRGB
@@ -297,10 +297,9 @@ timed out the Radeon `vcn_unified_0` ring before the destination control queue
 filled. The kernel reset the ring, and Mesa then called `abort` while FFmpeg
 destroyed the guilty VA encoder context during hoist teardown. Restoring the
 previously validated one-second reservoir removes that experiment, but one
-clean stress run cannot prove it caused the hardware fault. Codec work remains
-in-process for this tracer; process-isolated codec workers are the robust
-future boundary for containing a driver abort without taking down the
-compositor.
+clean stress run cannot prove it caused the hardware fault. Weld now runs
+desktop codecs in [isolated media workers](media-workers.md). A failed
+worker ends the affected session. Reconnect to start a new session.
 
 On this radeonsi path, AV1 expands the 944x484 input into a 960x496 bitstream
 and reports no smaller AV1 render rectangle. FFmpeg's ordinary software-upload
@@ -439,9 +438,7 @@ multiple Weld instances in one runtime directory.
 - Encoded mode supports opaque H.264 and AV1. It has no VP9, alpha plane,
   software codec fallback, cross-device capability negotiation, or
   decoded-output pool.
-- Decoder generation retirement is queued when transported layers rotate or
-  disappear and is applied by the worker before its next decode command; an
-  idle worker can therefore retain the last retired VA session until new work
-  arrives.
+- Decoder generation retirement wakes the assigned lane, including when no
+  further frames are due. The generation stays charged until acknowledgement.
 - There is no network transport, clipboard/DnD transfer, or filesystem path
   mediation in this binding.

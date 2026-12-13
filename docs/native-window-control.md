@@ -432,7 +432,8 @@ input schemas and output schemas. These commands work without a running host.
 The private same-user Unix socket carries bounded tarpc/MessagePack messages.
 Its request limit is 64 KiB and its response limit is 96 MiB. Socket credentials,
 private directory ownership and bounded connection admission remain enforced.
-Blocking native operations and media inspection run on service workers.
+Service workers handle blocking native operations and supervise private
+media children for inspection.
 Build/install Weld and `weldctl` together when changing this private contract.
 
 For a public JSON-RPC request or batch, send JSON to `weldctl rpc` on stdin:
@@ -461,6 +462,13 @@ or pacing can coalesce updates; completed recordings report that count alongside
 the number of submitted updates and encoded frames. `dropped_frames` is omitted
 until the encoder drains. The timeline describes updates observed by the
 recording consumer, which may already reflect upstream commit coalescing.
+
+Each recording has its own [encoder process](media-workers.md). If it exits
+unexpectedly, the recording reports `failed`. Start a new recording to retry.
+Check what input already reached the application before repeating a combined
+recording and input request. The nested regression check
+`uv run check-window-recording --worker-failure` exercises a forced encoder
+exit during concurrent recordings.
 
 ```sh
 weldctl window record --control w12 --options '{"duration_ms":700}' --json
