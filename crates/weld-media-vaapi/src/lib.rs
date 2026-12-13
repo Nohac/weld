@@ -10,8 +10,8 @@ mod probe;
 mod worker;
 
 pub use decoder_pool::{
-    DecodePoolLimits, VaapiDecodeCompletion, VaapiDecodeRequest, VaapiDecodeWorker,
-    VaapiDecodedFrame,
+    DecodePoolLimits, NativeProcessor, VaapiDecodeCompletion, VaapiDecodeRequest,
+    VaapiDecodeWorker, VaapiDecodedFrame,
 };
 pub use ffmpeg::{
     DecodeConversionTiming, DecodedPacket, EncodedPacket, FfmpegDecoder, FfmpegEncodeDevice,

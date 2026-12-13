@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     task::Poll,
 };
 
@@ -63,17 +63,7 @@ impl VaapiDecodeWorker {
         Ok(Self {
             pool: DecodePool::new(
                 limits,
-                move || {
-                    let device = VaapiDevice::open(&render_node)?;
-                    Ok(NativeProcessor {
-                        vpp: device.vpp_converter()?,
-                        device: FfmpegVaapiDevice::open(&render_node)?,
-                        sessions: HashMap::new(),
-                        pending: VecDeque::new(),
-                        poisoned: HashMap::new(),
-                        depth: limits.depth(),
-                    })
-                },
+                move || NativeProcessor::open(&render_node, limits.depth()),
                 notify,
             ),
         })
@@ -95,7 +85,8 @@ impl VaapiDecodeWorker {
     }
 }
 
-struct NativeProcessor {
+/// One lane of persistent, thread-local hardware decode state.
+pub struct NativeProcessor {
     // Hardware frames are released before the codec/device owners on shutdown.
     pending: VecDeque<NativePending>,
     poisoned: HashMap<GenerationKey, String>,
@@ -120,6 +111,19 @@ struct NativeSession {
 }
 
 impl NativeProcessor {
+    pub fn open(render_node: &Path, depth: usize) -> Result<Self> {
+        ensure!((1..=2).contains(&depth), "invalid decoder pipeline depth");
+        let device = VaapiDevice::open(render_node)?;
+        Ok(Self {
+            vpp: device.vpp_converter()?,
+            device: FfmpegVaapiDevice::open(render_node)?,
+            sessions: HashMap::new(),
+            pending: VecDeque::new(),
+            poisoned: HashMap::new(),
+            depth,
+        })
+    }
+
     fn prepare(&mut self, request: &VaapiDecodeRequest) -> Result<PendingDecodedFrame> {
         let frame = request.access_unit.frame;
         let key = (frame.stream, frame.generation);

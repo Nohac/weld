@@ -10,8 +10,11 @@ use std::{
 use weld_media::{
     EncodedAccessUnit, EncodedFrameKind, MediaFrameId, MediaStreamId, StreamGeneration, VideoCodec,
 };
-use weld_media_process::{EncoderWorker, dispatch, probe};
-use weld_media_vaapi::{VaapiDevice, VaapiEncodeInput, VaapiEncodeRequest, VaapiEncoderSettings};
+use weld_media_process::{DecoderWorker, EncoderWorker, dispatch, probe};
+use weld_media_vaapi::{
+    FfmpegDecoder, FfmpegVaapiDevice, VaapiDecodeRequest, VaapiDevice, VaapiEncodeInput,
+    VaapiEncodeRequest, VaapiEncoderSettings,
+};
 
 fn submit(
     worker: &mut EncoderWorker,
@@ -74,6 +77,78 @@ fn run(node: &Path, codec: VideoCodec) -> Result<()> {
     eprintln!(
         "{codec:?}: {} frames in {elapsed:?} including process and device startup",
         frames.len()
+    );
+    let (notify, wake) = mpsc::channel();
+    let mut decoder = DecoderWorker::spawn(node.to_owned(), move || {
+        let _ = notify.send(());
+    });
+    let mut images = Vec::new();
+    for chunk in frames.chunks(2) {
+        for packet in chunk {
+            decoder
+                .try_decode(VaapiDecodeRequest {
+                    token: packet.frame.sequence + 1,
+                    access_unit: packet.clone(),
+                    visible_width: width,
+                    visible_height: height,
+                    xrgb_modifiers: vec![0],
+                })
+                .expect("admit");
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let target = images.len() + chunk.len();
+        while images.len() < target {
+            wake.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            let (completed, failure) = decoder.drain();
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            for completion in completed {
+                let mut output = completion.result?;
+                let frame = output.pop().context("no decoded image")?;
+                ensure!(frame.frame == frames[images.len()].frame);
+                images.push(frame.dmabuf);
+            }
+        }
+    }
+    let snapshot = vpp.read_bgra(&images[0], width, height)?;
+    eprintln!(
+        "pre-exit BGRA {:?}, source {:?}",
+        &snapshot[..4],
+        &pixels[..4]
+    );
+    decoder.retire(MediaStreamId::new(1), StreamGeneration::new(1))?;
+    drop(decoder);
+    // The last sender belongs to the supervisor until it has reaped its child.
+    while wake.recv_timeout(Duration::from_secs(5)) != Err(mpsc::RecvTimeoutError::Disconnected) {
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "decoder did not exit"
+        );
+    }
+    let reference_device = FfmpegVaapiDevice::open(node)?;
+    let mut reference = FfmpegDecoder::new(codec, &reference_device, 2)?;
+    for (index, (image, packet)) in images.iter().zip(&frames).enumerate() {
+        let output = vpp.read_bgra(image, width, height)?;
+        if index == 0 {
+            ensure!(
+                snapshot == output,
+                "decoded image changed after decoder exit"
+            );
+        }
+        let decoded = reference
+            .submit(&packet.payload, packet.timestamp_micros)?
+            .finish(width, height, &[0], &vpp)?;
+        let expected = vpp.read_bgra(&decoded.dmabuf, width, height)?;
+        ensure!(
+            output == expected,
+            "worker output differs from direct decoding on frame {index}"
+        );
+        ensure!(output.iter().any(|byte| *byte != 0), "empty decoded output");
+    }
+    eprintln!(
+        "{codec:?}: {} decoded DMA-BUFs readable after worker exit",
+        images.len()
     );
     Ok(())
 }

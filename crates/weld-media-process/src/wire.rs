@@ -3,14 +3,19 @@
 use std::path::PathBuf;
 
 use crate::encode::{Frame, Grant};
+use crate::{buffer::Layout, decode::Decode};
 use serde::{Deserialize, Serialize};
-use weld_media::{EncodedFrameKind, VideoCodec};
+use weld_media::{EncodedFrameKind, MediaFrameId, MediaStreamId, StreamGeneration, VideoCodec};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Operation {
     OpenEncoder(PathBuf, Option<PathBuf>),
     Encode(Frame),
     Publish(Grant),
+    OpenDecoder(PathBuf, usize),
+    Decode(Decode),
+    Finish,
+    Retire(MediaStreamId, StreamGeneration),
     Probe(PathBuf),
     Inspect,
 }
@@ -20,6 +25,7 @@ pub(crate) enum Reply {
     Ready,
     Encoded(u64, usize, EncodedFrameKind),
     Published(u64),
+    Decoded(MediaFrameId, Layout),
     Probed(Capabilities),
     Inspected,
 }

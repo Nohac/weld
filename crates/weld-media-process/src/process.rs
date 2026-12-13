@@ -33,6 +33,7 @@ use weld_media::VideoCodec;
 use weld_media_vaapi::probe_vaapi_device;
 use weld_system::{DescriptorReservation, packet};
 
+use crate::decode::Decoding;
 use crate::encode::Encoding;
 use crate::wire::{Capabilities, Media, MediaClient, Operation, Reply};
 
@@ -83,6 +84,7 @@ pub fn dispatch(inspector: Inspector) -> Result<bool> {
         socket,
         inspector,
         encoder: Encoding::default(),
+        decoder: Decoding::default(),
     })));
     runtime()?.block_on(async {
         let stream = tokio::net::UnixStream::from_std(stream)?;
@@ -105,6 +107,7 @@ struct State {
     socket: OwnedFd,
     inspector: Inspector,
     encoder: Encoding,
+    decoder: Decoding,
 }
 
 impl Media for Server {
@@ -136,6 +139,12 @@ impl State {
             Operation::OpenEncoder(node, dump) => Ok((self.encoder.open(node, dump)?, vec![])),
             Operation::Encode(frame) => Ok((self.encoder.encode(frame, incoming)?, vec![])),
             Operation::Publish(grant) => Ok((self.encoder.publish(grant, incoming)?, vec![])),
+            Operation::OpenDecoder(node, depth) => Ok((self.decoder.open(node, depth)?, vec![])),
+            Operation::Decode(frame) => Ok((self.decoder.submit(frame, incoming)?, vec![])),
+            Operation::Finish => self.decoder.finish(),
+            Operation::Retire(stream, generation) => {
+                Ok((self.decoder.retire(stream, generation)?, vec![]))
+            }
             Operation::Probe(path) => {
                 ensure!(incoming.is_empty(), "unexpected probe descriptors");
                 let media = probe_vaapi_device(&path)?;

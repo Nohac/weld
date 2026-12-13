@@ -156,10 +156,10 @@ mod vaapi {
         ClientRuntimeNotifier, ClientRuntimeWakeSource, client_runtime_notifier,
     };
     use weld_media::{MediaStreamId, StreamGeneration, VideoCodec};
-    use weld_media_process::{EncoderWorker, ReadComplete};
+    use weld_media_process::{DecoderWorker, EncoderWorker, ReadComplete};
     use weld_media_vaapi::{
-        VaapiDecodeRequest, VaapiDecodeWorker, VaapiDmabuf, VaapiDmabufObject, VaapiDmabufPlane,
-        VaapiEncodeInput, VaapiEncodeRequest, VaapiEncoderSettings, VaapiWorkerSubmitError,
+        VaapiDecodeRequest, VaapiDmabuf, VaapiDmabufObject, VaapiDmabufPlane, VaapiEncodeInput,
+        VaapiEncodeRequest, VaapiEncoderSettings, VaapiWorkerSubmitError,
     };
 
     use weld_client::{ClientBufferLease, ComposedBuffer, PresentationRate};
@@ -255,7 +255,7 @@ mod vaapi {
             "Weld exposes no XRGB DMA-BUF modifier for decoded video"
         );
         Ok(Box::new(VaapiDecoder {
-            worker: VaapiDecodeWorker::spawn(capabilities.render_node.clone(), notify)?,
+            worker: DecoderWorker::spawn(capabilities.render_node.clone(), notify),
             codec,
             xrgb_modifiers,
         }))
@@ -452,7 +452,7 @@ mod vaapi {
     }
 
     struct VaapiDecoder {
-        worker: VaapiDecodeWorker,
+        worker: DecoderWorker,
         codec: VideoCodec,
         xrgb_modifiers: Vec<u64>,
     }

@@ -145,6 +145,10 @@ enum Event<O> {
 /// the processor itself need not be Send. Only requests and output values cross
 /// threads. Native output ownership and synchronization belong to the backend.
 pub trait DecodeProcessor: 'static {
+    /// Supervisors that own cancellable child processes reap them on their
+    /// own threads. Native in-process owners keep synchronous shutdown.
+    const DETACH_ON_DROP: bool = false;
+
     /// The backend's owned request, including any native target configuration.
     type Request: DecodeJob;
     /// Completed outputs must own storage/leases that remain valid and immutable
@@ -509,6 +513,9 @@ impl<P: DecodeProcessor> Drop for DecodePool<P> {
     fn drop(&mut self) {
         for worker in &mut self.workers {
             worker.commands.take();
+        }
+        if P::DETACH_ON_DROP {
+            return;
         }
         // No worker can block sending a completion. Native calls still have to
         // finish; a GPU/driver hang is not made recoverable by this pool.
