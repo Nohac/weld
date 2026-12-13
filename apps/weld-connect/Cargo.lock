@@ -7530,6 +7530,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "base64 0.22.1",
+ "bytes",
  "futures-lite",
  "getrandom 0.3.4",
  "iroh",
@@ -7570,6 +7571,7 @@ name = "weld-media"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "serde",
  "tracing",
 ]

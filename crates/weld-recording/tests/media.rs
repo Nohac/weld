@@ -67,7 +67,7 @@ fn av1_and_h264_recordings_can_be_scrubbed_cropped_and_remuxed() -> Result<()> {
                         EncodedFrameKind::Delta
                     },
                     timestamp_micros: info.time_us,
-                    payload: packet.data().unwrap_or_default().to_vec(),
+                    payload: packet.data().unwrap_or_default().to_vec().into(),
                 };
                 EncodedFrame {
                     info,
@@ -372,7 +372,7 @@ fn av1_and_h264_recordings_can_be_scrubbed_cropped_and_remuxed() -> Result<()> {
             codec: name,
             kind: EncodedFrameKind::Keyframe,
             timestamp_micros: 0,
-            payload: vec![],
+            payload: Default::default(),
         }
         .into();
         clip.info.duration_ms = 600_000;

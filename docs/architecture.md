@@ -424,7 +424,10 @@ The runtime responsibilities are:
   each new family. It does not own client buffers, ordinary receiver
   presentation, a network transport, or a media codec.
 - `weld-media` owns transport- and platform-neutral media identities and
-  encoded payload contracts. Its additive `decode` feature owns bounded,
+  encoded payload contracts. An access unit owns immutable `Bytes`. The Iroh
+  writer hands the header and payload to QUIC as separate owned chunks with
+  unchanged wire framing. A completed write returns queue capacity, while the
+  underlying payload owner can live through retransmission. Its additive `decode` feature owns bounded,
   stream-affine worker execution with backend-defined requests and outputs.
   It owns no native graphics API, codec backend, transport, Smithay, or Bevy
   object. Consumers of only the media records do not enable worker dependencies.

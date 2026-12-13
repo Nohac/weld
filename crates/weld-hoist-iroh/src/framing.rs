@@ -3,6 +3,7 @@
 use std::io;
 
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weld_hoist_protocol::{EncodedAccessUnitHeader, MediaEnvelope};
@@ -11,14 +12,6 @@ use weld_media::EncodedAccessUnit;
 pub(crate) const MAX_CONTROL_BYTES: usize = 192 * 1024;
 pub(crate) const MAX_MEDIA_BYTES: usize = weld_hoist_protocol::MAX_ENCODED_ACCESS_UNIT_BYTES;
 
-pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    value: &impl Serialize,
-) -> Result<()> {
-    write_record_buffered(writer, value, &mut Vec::new()).await?;
-    Ok(())
-}
-
 /// Writes one unchanged wire record, retaining scratch capacity across calls.
 /// A failed/partially completed write is terminal for the owning stream.
 pub(crate) async fn write_record_buffered<W: AsyncWrite + Unpin>(
@@ -26,6 +19,15 @@ pub(crate) async fn write_record_buffered<W: AsyncWrite + Unpin>(
     value: &impl Serialize,
     scratch: &mut Vec<u8>,
 ) -> Result<usize> {
+    encode_record(value, scratch)?;
+    writer
+        .write_all(scratch)
+        .await
+        .context("could not write Iroh control record")?;
+    Ok(scratch.len())
+}
+
+fn encode_record(value: &impl Serialize, scratch: &mut Vec<u8>) -> Result<()> {
     scratch.clear();
     scratch.extend_from_slice(&[0; 4]);
     // Postcard consumes its Extend destination. On serialization failure the
@@ -40,11 +42,7 @@ pub(crate) async fn write_record_buffered<W: AsyncWrite + Unpin>(
     );
     let length = u32::try_from(body_length).context("Iroh frame length exceeds wire range")?;
     scratch[..4].copy_from_slice(&length.to_le_bytes());
-    writer
-        .write_all(scratch)
-        .await
-        .context("could not write Iroh control record")?;
-    Ok(scratch.len())
+    Ok(())
 }
 
 pub(crate) async fn read_record<R: AsyncRead + Unpin, T: DeserializeOwned>(
@@ -67,10 +65,9 @@ pub(crate) async fn read_record_buffered<R: AsyncRead + Unpin, T: DeserializeOwn
     postcard::from_bytes(scratch).context("Iroh control record is invalid")
 }
 
-pub(crate) async fn write_media<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    packet: MediaEnvelope<EncodedAccessUnit>,
-) -> Result<()> {
+/// Preserve the length-prefixed Postcard header followed by the raw payload.
+/// Giving QUIC ownership lets it retain the backing lease for retransmissions.
+pub(crate) fn media_chunks(packet: MediaEnvelope<EncodedAccessUnit>) -> Result<[Bytes; 2]> {
     ensure!(
         !packet.access_unit.payload.is_empty()
             && packet.access_unit.payload.len() <= MAX_MEDIA_BYTES,
@@ -78,8 +75,8 @@ pub(crate) async fn write_media<W: AsyncWrite + Unpin>(
     );
     let payload_bytes = u32::try_from(packet.access_unit.payload.len())
         .context("Iroh media payload length exceeds wire range")?;
-    write_record(
-        writer,
+    let mut header = Vec::new();
+    encode_record(
         &MediaEnvelope {
             session: packet.session,
             access_unit: EncodedAccessUnitHeader {
@@ -90,12 +87,9 @@ pub(crate) async fn write_media<W: AsyncWrite + Unpin>(
                 payload_bytes,
             },
         },
-    )
-    .await?;
-    writer
-        .write_all(&packet.access_unit.payload)
-        .await
-        .context("could not write Iroh media payload")
+        &mut header,
+    )?;
+    Ok([header.into(), packet.access_unit.payload])
 }
 
 pub(crate) async fn read_media<R: AsyncRead + Unpin>(
@@ -120,7 +114,7 @@ pub(crate) async fn read_media<R: AsyncRead + Unpin>(
             codec: packet.access_unit.codec,
             kind: packet.access_unit.kind,
             timestamp_micros: packet.access_unit.timestamp_micros,
-            payload,
+            payload: payload.into(),
         },
     })
 }

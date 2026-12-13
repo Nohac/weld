@@ -325,7 +325,7 @@ fn encode_one(
             codec: request.settings.codec(),
             kind: packet.kind,
             timestamp_micros: packet.timestamp_micros,
-            payload: packet.payload,
+            payload: packet.payload.into(),
         })
     };
     if result.is_err() {

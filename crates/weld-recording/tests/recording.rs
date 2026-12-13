@@ -57,7 +57,7 @@ impl EncodeBackend for Encoder {
                     EncodedFrameKind::Delta
                 },
                 timestamp_micros: request.timestamp_micros,
-                payload: vec![1; self.payload_bytes],
+                payload: vec![1; self.payload_bytes].into(),
             }),
         });
         Ok(())

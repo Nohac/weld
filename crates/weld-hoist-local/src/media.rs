@@ -83,6 +83,6 @@ pub(crate) fn import_access_unit(
         codec: access_unit.header.codec,
         kind: access_unit.header.kind,
         timestamp_micros: access_unit.header.timestamp_micros,
-        payload,
+        payload: payload.into(),
     })
 }

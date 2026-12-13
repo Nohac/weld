@@ -2,7 +2,7 @@ use std::{
     pin::Pin,
     task::{Context as TaskContext, Poll},
 };
-use tokio::io::{AsyncWriteExt, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use weld_hoist_protocol::HoistSessionId;
 use weld_media::{EncodedFrameKind, MediaFrameId, MediaStreamId, StreamGeneration, VideoCodec};
 
@@ -162,7 +162,10 @@ async fn buffered_reader_bounds_before_resize_and_rejects_partial_records() {
 #[tokio::test]
 async fn control_record_roundtrips_and_rejects_oversized_length() {
     let (mut writer, mut reader) = duplex(MAX_CONTROL_BYTES + 16);
-    let send = tokio::spawn(async move { write_record(&mut writer, &17_u64).await });
+    let send =
+        tokio::spawn(
+            async move { write_record_buffered(&mut writer, &17_u64, &mut Vec::new()).await },
+        );
     assert_eq!(
         read_record::<_, u64>(&mut reader).await.expect("record"),
         17
@@ -186,14 +189,13 @@ async fn media_payload_roundtrips_without_postcard_payload_framing() {
             codec: VideoCodec::Av1,
             kind: EncodedFrameKind::Keyframe,
             timestamp_micros: 5,
-            payload: vec![6, 7, 8],
+            payload: vec![6, 7, 8].into(),
         },
     };
-    let (mut writer, mut reader) = duplex(1024);
-    let outgoing = expected.clone();
-    let send = tokio::spawn(async move { write_media(&mut writer, outgoing).await });
-    let actual = read_media(&mut reader).await.expect("media");
-    send.await.expect("writer task").expect("write media");
+    let [header, payload] = media_chunks(expected.clone()).expect("frame");
+    assert_eq!(payload.as_ptr(), expected.access_unit.payload.as_ptr());
+    let mut stream = header.as_ref().chain(payload.as_ref());
+    let actual = read_media(&mut stream).await.expect("media");
     assert_eq!(actual.session, expected.session);
     assert_eq!(actual.access_unit, expected.access_unit);
 }
@@ -211,7 +213,9 @@ async fn truncated_media_payload_is_rejected() {
         },
     };
     let (mut writer, mut reader) = duplex(1024);
-    write_record(&mut writer, &header).await.expect("header");
+    write_record_buffered(&mut writer, &header, &mut Vec::new())
+        .await
+        .expect("header");
     writer.write_all(&[1, 2]).await.expect("partial payload");
     writer.shutdown().await.expect("shutdown");
     assert!(read_media(&mut reader).await.is_err());

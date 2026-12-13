@@ -2,6 +2,7 @@
 
 use crate::{FrameInfo, RecordedEvent};
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use std::{
     fs::File,
     os::unix::fs::FileExt,
@@ -31,7 +32,7 @@ impl From<weld_media::audio::AudioPacket> for AudioFrame {
         Self {
             stream: packet.stream,
             timestamp_micros: packet.timestamp_micros,
-            payload: Payload::Memory(packet.samples),
+            payload: Payload::Memory(packet.samples.into()),
         }
     }
 }
@@ -60,7 +61,7 @@ pub struct Packet {
 }
 
 enum Payload {
-    Memory(Vec<u8>),
+    Memory(Bytes),
     Stored {
         file: Arc<File>,
         offset: u64,
@@ -93,7 +94,7 @@ impl Packet {
 impl Payload {
     fn bytes(&self) -> Result<Vec<u8>> {
         match self {
-            Payload::Memory(bytes) => Ok(bytes.clone()),
+            Payload::Memory(bytes) => Ok(bytes.to_vec()),
             Payload::Stored {
                 file,
                 offset,
@@ -176,7 +177,7 @@ impl Storage {
                         if worker_cancelled.load(Ordering::Acquire) {
                             break;
                         }
-                        let bytes = match &packet {
+                        let bytes: &[u8] = match &packet {
                             WritePacket::Video(_, unit) => &unit.payload,
                             WritePacket::Audio(packet) => &packet.samples,
                         };

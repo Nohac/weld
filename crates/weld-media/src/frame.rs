@@ -1,3 +1,5 @@
+use bytes::Bytes;
+
 use crate::MediaFrameId;
 
 /// Codec carried by one negotiated stream generation.
@@ -25,5 +27,6 @@ pub struct EncodedAccessUnit {
     pub codec: VideoCodec,
     pub kind: EncodedFrameKind,
     pub timestamp_micros: u64,
-    pub payload: Vec<u8>,
+    /// Clones and slices keep the underlying allocation leased through the last reader.
+    pub payload: Bytes,
 }

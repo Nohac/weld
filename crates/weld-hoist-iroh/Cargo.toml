@@ -9,6 +9,7 @@ default = []
 native = ["dep:weld-core"]
 
 [dependencies]
+bytes.workspace = true
 weld-session.workspace = true
 async-channel = "2.5"
 weld-access.workspace = true

@@ -7,16 +7,14 @@ use std::{
     time::Instant,
 };
 
-use anyhow::Result;
-use tokio::{
-    io::AsyncWrite,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
-};
+use anyhow::{Context, Result};
+use iroh::endpoint::SendStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use weld_hoist_encoded::{MediaSendCounters, MediaSendSnapshot};
 use weld_hoist_protocol::MediaEnvelope;
 use weld_media::EncodedAccessUnit;
 
-use crate::framing::write_media;
+use crate::framing::media_chunks;
 
 type MediaPacket = MediaEnvelope<EncodedAccessUnit>;
 const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
@@ -242,8 +240,8 @@ impl Drop for SendTicket {
 
 /// Runs after the binding's stream preamble. Cancelling a partially written
 /// record is terminal for that stream; the caller must close the peer as before.
-pub(crate) async fn write_media_queue<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+pub(crate) async fn write_media_queue(
+    writer: &mut SendStream,
     receiver: &mut mpsc::Receiver<QueuedMedia>,
     writable: impl Fn() -> Result<()>,
 ) -> Result<()> {
@@ -255,7 +253,11 @@ pub(crate) async fn write_media_queue<W: AsyncWrite + Unpin>(
     }) = receiver.recv().await
     {
         ticket.started(Instant::now());
-        write_media(writer, packet).await?;
+        let mut chunks = media_chunks(packet)?;
+        writer
+            .write_all_chunks(&mut chunks)
+            .await
+            .context("could not write Iroh media record")?;
         ticket.finish(Some(Instant::now()));
         drop((_bytes, _record));
         writable()?;
