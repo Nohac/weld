@@ -431,6 +431,12 @@ The runtime responsibilities are:
   stream-affine worker execution with backend-defined requests and outputs.
   It owns no native graphics API, codec backend, transport, Smithay, or Bevy
   object. Consumers of only the media records do not enable worker dependencies.
+- `weld-media-shm` owns Linux shared packet storage. The local encoded
+  receiver maps size-checked immutable descriptors directly. A separate
+  `OutputPool` reserves disjoint ranges for a trusted child, retains retired
+  mappings through the final reader and signals returned capacity. The pool
+  currently runs in tests. Production VA-API still uses in-process threads.
+  See the [media worker plan](media-workers.md).
 - `weld-media-vaapi` owns Linux FFmpeg/VA-API capability discovery and hardware
   media stages behind `weld-media` contracts. FFmpeg and libva types do not
   cross that boundary. Its native decoder processor runs inside

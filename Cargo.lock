@@ -9857,6 +9857,7 @@ dependencies = [
  "weld-hoist-encoded",
  "weld-hoist-protocol",
  "weld-media",
+ "weld-media-shm",
  "weld-session",
  "zeroize",
 ]
@@ -9878,6 +9879,7 @@ dependencies = [
  "weld-hoist-encoded",
  "weld-hoist-protocol",
  "weld-media",
+ "weld-media-shm",
 ]
 
 [[package]]
@@ -9959,6 +9961,15 @@ dependencies = [
  "libc",
  "ndk",
  "weld-media",
+]
+
+[[package]]
+name = "weld-media-shm"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "memmap2",
+ "rustix 1.1.4",
 ]
 
 [[package]]

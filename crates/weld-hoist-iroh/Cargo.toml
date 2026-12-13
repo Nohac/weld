@@ -40,3 +40,6 @@ weld-media = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+weld-media-shm.workspace = true

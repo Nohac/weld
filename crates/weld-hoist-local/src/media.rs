@@ -1,13 +1,10 @@
-use std::{
-    fs::File,
-    io::{Read, Seek},
-    os::fd::{AsFd, OwnedFd},
-};
+use std::os::fd::{AsFd, OwnedFd};
 
 use anyhow::{Context, Result, ensure};
 use smithay::utils::SealedFile;
 use weld_hoist_protocol::{EncodedAccessUnitHeader, MAX_ENCODED_ACCESS_UNIT_BYTES};
 use weld_media::EncodedAccessUnit;
+use weld_media_shm::import_sealed_packet;
 
 use crate::{LocalEncodedAccessUnit, ensure_descriptors_consumed};
 
@@ -59,30 +56,11 @@ pub(crate) fn import_access_unit(
         payload_bytes > 0 && payload_bytes <= MAX_ENCODED_ACCESS_UNIT_BYTES,
         "encoded access unit has an invalid length"
     );
-    let mut file = File::from(descriptor);
-    let required_seals = smithay::reexports::rustix::fs::SealFlags::SHRINK
-        | smithay::reexports::rustix::fs::SealFlags::GROW
-        | smithay::reexports::rustix::fs::SealFlags::WRITE;
-    let seals = smithay::reexports::rustix::fs::fcntl_get_seals(&file)
-        .context("failed to inspect encoded access unit seals")?;
-    ensure!(
-        seals.contains(required_seals),
-        "encoded access unit descriptor is not sealed"
-    );
-    let actual = usize::try_from(file.metadata()?.len())
-        .context("encoded access unit length exceeds address space")?;
-    ensure!(
-        actual == payload_bytes,
-        "encoded access unit descriptor length differs from its record"
-    );
-    file.rewind()?;
-    let mut payload = vec![0; payload_bytes];
-    file.read_exact(&mut payload)?;
     Ok(EncodedAccessUnit {
         frame: access_unit.header.frame,
         codec: access_unit.header.codec,
         kind: access_unit.header.kind,
         timestamp_micros: access_unit.header.timestamp_micros,
-        payload: payload.into(),
+        payload: import_sealed_packet(descriptor, payload_bytes)?,
     })
 }

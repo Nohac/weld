@@ -79,9 +79,10 @@ codec path:
 - DMA-BUF input remains device resident and its source lease completes after
   VPP and encoding. Foot's already-normalized SHM pixels are copied once into
   owned worker input and release immediately after that copy.
-- Encoded access units are carried in bounded sealed descriptors. The
-  destination decodes and VPP-converts them into XRGB DMA-BUFs at the exact
-  visible client extent; those imports retire after destination GPU use.
+- Each encoded access unit travels in a sealed descriptor. The destination
+  verifies the write and size seals and exact payload length, then maps the
+  bytes directly for decoder admission. The decoder and VPP produce XRGB
+  DMA-BUFs at the visible extent. Imports retire after destination GPU use.
 - Resize commits coalesce while the destination reports an active resize. The
   last decoded frame scales with the Weld window, and the newest settled
   client commit starts the replacement codec generation.

@@ -5,6 +5,77 @@ use std::net::Ipv4Addr;
 use weld_hoist_core::session::server::SessionRuntime;
 use weld_hoist_encoded::{EncodedDestinationTransport, ReceiveBudget};
 
+#[cfg(target_os = "linux")]
+use {
+    std::{fs::File, os::unix::fs::FileExt},
+    weld_hoist_encoded::{SendStatus, SourceTransportPacket},
+    weld_hoist_protocol::{HoistSessionId, MediaEnvelope},
+    weld_media::{
+        EncodedAccessUnit, EncodedFrameKind, MediaFrameId, MediaStreamId, StreamGeneration,
+    },
+    weld_media_shm::OutputPool,
+};
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_output_roundtrips_over_iroh_and_returns_capacity() -> Result<()> {
+    let directory = ExchangeDirectory::new();
+    let host = IrohHost::bind(&SessionRuntime::start()?, IrohNetwork::Direct)?;
+    let destination = IrohHost::bind(&SessionRuntime::start()?, IrohNetwork::Direct)?;
+    let identity = directory.0.join("destination.identity");
+    let ticket = directory.0.join("source.ticket");
+    let timeout = Duration::from_secs(5);
+    destination.publish_identity(&identity)?;
+    let pending =
+        host.begin_accept_source(&ticket, &identity, VideoCodec::Av1, notifier(), timeout)?;
+    let peer =
+        destination.connect_destination(&ticket, vec![VideoCodec::Av1], notifier(), timeout)?;
+    let source = pending.wait()?;
+
+    let (wake, released) = std_mpsc::channel();
+    let mut pool = OutputPool::new(8_000_000, 2_000_000, move || {
+        let _ = wake.send(());
+    })?;
+    let expected = vec![0xab; 64 * 1024];
+    let grant = pool
+        .try_reserve(expected.len())?
+        .context("first allocation")?;
+    // SAFETY: Only this grant is written, synchronously before publication.
+    File::from(unsafe { grant.writer_descriptor()? }).write_all_at(&expected, 0)?;
+    let packet = SourceTransportPacket::Media(MediaEnvelope {
+        session: HoistSessionId::new(1),
+        access_unit: EncodedAccessUnit {
+            frame: MediaFrameId::new(MediaStreamId::new(1), StreamGeneration::new(1), 0),
+            codec: VideoCodec::Av1,
+            kind: EncodedFrameKind::Keyframe,
+            timestamp_micros: 5,
+            payload: grant.publish(),
+        },
+    });
+    assert!(matches!(
+        source.try_send(packet).expect("send"),
+        SendStatus::Sent
+    ));
+    wait_until(|| {
+        peer.drain(ReceiveBudget::ALL)
+            .expect("receive")
+            .into_iter()
+            .any(|packet| {
+                let SourceTransportPacket::Media(envelope) = packet else {
+                    return false;
+                };
+                assert_eq!(envelope.access_unit.payload, expected);
+                true
+            })
+    });
+    released.recv_timeout(timeout)?;
+    let next = pool
+        .try_reserve(pool.capacity())?
+        .context("released mapping")?;
+    assert_eq!(next.generation(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn application_registered_service_runs_without_hoist_or_pairing_setup() {
     use weld_session::connection::{PacketConnection, PacketReceive, PacketSend};

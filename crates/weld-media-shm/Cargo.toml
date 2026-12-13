@@ -1,0 +1,10 @@
+[package]
+name = "weld-media-shm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+memmap2.workspace = true
+rustix = { workspace = true, features = ["fs"] }

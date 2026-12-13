@@ -14,6 +14,16 @@ goal is to contain a process-local abort and keep the host responsive. Multiple
 sessions may lose their contexts in the same reset. A device-wide reset may
 still affect compositor rendering. The cause of the hang remains open.
 
+## Implementation status
+
+The first slice implements the parent allocator and immutable payload leases
+in `weld-media-shm`. The existing Iroh send path accepts owned chunks and the
+local encoded receiver maps sealed packets. These continue to work with
+in-process encoders. The process test uses a CPU writer with an inherited
+descriptor and a private control socket. Production process supervision,
+worker RPC, descriptor registration and direct FFmpeg output into the pool
+remain to be implemented.
+
 ## Ownership
 
 - Dispatch the private worker entry point before normal compositor startup.
