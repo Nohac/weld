@@ -183,7 +183,7 @@ impl<Event: 'static> NativeRuntime<Event> {
             self.launches.is_none(),
             "host launch service already installed"
         );
-        let (queue, source) = requests.into_parts();
+        let (queue, source) = requests.into_parts()?;
         register_client_wake_sources(&self.event_loop.handle(), vec![source])?;
         self.launches = Some(queue);
         Ok(())

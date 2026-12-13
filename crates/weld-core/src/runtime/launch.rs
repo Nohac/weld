@@ -116,13 +116,11 @@ pub struct LaunchRequests {
     receiver: Receiver<PendingLaunch>,
     wake: ClientRuntimeNotifier,
     source: ClientRuntimeWakeSource,
-    monitor: LaunchMonitor,
 }
 
 /// Creates an idle, bounded launch channel and its host wake source.
 pub fn launch_channel() -> std::io::Result<(ClientLauncher, LaunchRequests)> {
     let (wake, source) = client_runtime_notifier()?;
-    let monitor = LaunchMonitor::new(wake.clone())?;
     let (sender, receiver) = mpsc::sync_channel(CAPACITY);
     Ok((
         ClientLauncher {
@@ -133,22 +131,24 @@ pub fn launch_channel() -> std::io::Result<(ClientLauncher, LaunchRequests)> {
             receiver,
             wake,
             source,
-            monitor,
         },
     ))
 }
 
 impl LaunchRequests {
-    pub(super) fn into_parts(self) -> (LaunchQueue, ClientRuntimeWakeSource) {
-        (
+    pub(super) fn into_parts(self) -> std::io::Result<(LaunchQueue, ClientRuntimeWakeSource)> {
+        // Installation follows host signal setup. The monitor must inherit
+        // the blocked SIGTERM/SIGINT mask so calloop owns process shutdown.
+        let monitor = LaunchMonitor::new(self.wake.clone())?;
+        Ok((
             LaunchQueue {
                 receiver: self.receiver,
                 wake: self.wake,
                 listeners: Vec::new(),
-                monitor: self.monitor,
+                monitor,
             },
             self.source,
-        )
+        ))
     }
 }
 

@@ -1,6 +1,7 @@
 """Exercise hardware recording, CLI/public RPC and MCP in a private nested host."""
 
 import base64
+import ctypes
 import json
 import math
 import os
@@ -23,6 +24,12 @@ from dev.paths import ROOT
 
 def main(
     no_build: Annotated[bool, typer.Option("--no-build")] = False,
+    worker_failure: Annotated[
+        bool,
+        typer.Option(
+            "--worker-failure", help="Kill a private encoder and verify isolation."
+        ),
+    ] = False,
 ):
     root = ROOT
     if not no_build:
@@ -41,6 +48,7 @@ def main(
             cwd=root,
             check=True,
         )
+    (root / "target/validation").mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="recording-", dir=root / "target/validation"))
     tone = run / "tone.wav"
     with wave.open(str(tone), "wb") as audio:
@@ -257,6 +265,89 @@ def main(
                 pass
             else:
                 raise AssertionError("released recording still readable")
+
+            if worker_failure:
+
+                def workers():
+                    children = set()
+                    for task in Path(f"/proc/{host.pid}/task").glob("*/children"):
+                        try:
+                            pids = task.read_text().split()
+                        except FileNotFoundError:
+                            continue
+                        for pid in pids:
+                            process = Path("/proc") / pid
+                            try:
+                                args = (process / "cmdline").read_bytes().split(b"\0")
+                                if args[1:] == [b"--internal-media-worker", b""] and (
+                                    process / "exe"
+                                ).samefile(f"/proc/{host.pid}/exe"):
+                                    children.add(int(pid))
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                    return children
+
+                wait(lambda: not workers(), "completed inspection workers to exit")
+                doomed = rpc(
+                    "record", control=control, options={"duration_ms": 8000}, wait=False
+                )
+                wait(
+                    lambda: (
+                        rpc("recording_info", recording=doomed["id"])["frame_count"] > 0
+                    ),
+                    "first worker frame",
+                )
+                (pid,) = workers()
+                # The project's Python build can omit the Linux pidfd wrappers.
+                libc = ctypes.CDLL(None, use_errno=True)
+                worker = libc.pidfd_open(pid, 0)
+                if worker < 0:
+                    raise OSError(ctypes.get_errno(), "pidfd_open")
+                try:
+                    survivor = rpc(
+                        "record",
+                        control=control,
+                        options={"duration_ms": 1800},
+                        wait=False,
+                    )
+                    wait(
+                        lambda: (
+                            rpc("recording_info", recording=survivor["id"])[
+                                "frame_count"
+                            ]
+                            > 0
+                        ),
+                        "second worker frame",
+                    )
+                    active = workers()
+                    if pid not in active or len(active) != 2:
+                        raise RuntimeError("private encoder children changed")
+                    if libc.pidfd_send_signal(worker, signal.SIGKILL, None, 0) != 0:
+                        raise OSError(ctypes.get_errno(), "pidfd_send_signal")
+                finally:
+                    os.close(worker)
+                wait(
+                    lambda: (
+                        rpc("recording_info", recording=doomed["id"])["status"]
+                        == "failed"
+                    ),
+                    "failed recording after worker exit",
+                )
+                rpc("input", control=control, actions=[["p", "a"]])
+                wait(
+                    lambda: (
+                        rpc("recording_info", recording=survivor["id"])["status"]
+                        == "complete"
+                    ),
+                    "independent recording to complete",
+                )
+                for clip in (doomed, survivor):
+                    rpc("recording_release", recording=clip["id"])
+                wait(lambda: not workers(), "worker reaping")
+                print(
+                    "PASS encoder crash contained, input and concurrent recording survived",
+                    flush=True,
+                )
 
             timeline = {
                 "actions": [

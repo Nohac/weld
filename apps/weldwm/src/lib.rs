@@ -69,6 +69,33 @@ pub fn run(mut arguments: AppArguments) -> Result<()> {
     let bitrate_budget = bitrate_budget::for_source(&arguments)?;
     let iroh_timeout = Duration::from_secs(arguments.hoist_iroh_timeout.unwrap_or(120));
 
+    let device_options = devices::DeviceOptions::from_arguments(&arguments);
+    let ipc_service = weld_sway_ipc::PreparedIpcService::bind()?;
+    let (launcher, launch_requests) = weld_core::runtime::launch::launch_channel()?;
+    let (drag, drag_requests) = weld_core::runtime::drag::drag_channel()?;
+    let mut app = WeldApp::builder()
+        .launch_requests(launch_requests)
+        .drag_requests(drag_requests)
+        .client_environment(vec![
+            (
+                "SWAYSOCK".into(),
+                ipc_service.socket_path().into_os_string(),
+            ),
+            ("I3SOCK".into(), ipc_service.socket_path().into_os_string()),
+        ])
+        .xwayland(arguments.xwayland)
+        .backend(backend.into())
+        .launch(std::mem::take(&mut arguments.client))
+        .screenshot(arguments.screenshot.take())
+        .remote_debug(arguments.remote_debug.take())
+        .scale(arguments.scale)
+        .output_settings(configuration.output_settings())
+        .socket_name(arguments.wayland_socket.clone())
+        .keyboard_repeat_mode(arguments.keyboard_repeat_mode.map(Into::into))
+        .build()?;
+
+    // Build the native host before starting the Iroh runtime so all network
+    // workers inherit calloop's SIGINT/SIGTERM mask.
     enum PendingHoistTransport {
         LocalSource(LocalPacketListener),
         LocalDestination(std::path::PathBuf),
@@ -108,7 +135,6 @@ pub fn run(mut arguments: AppArguments) -> Result<()> {
         None
     };
 
-    let device_options = devices::DeviceOptions::from_arguments(&arguments);
     let device_host = match &pending_transport {
         Some(
             PendingHoistTransport::IrohSource { host, .. }
@@ -117,29 +143,6 @@ pub fn run(mut arguments: AppArguments) -> Result<()> {
         _ => None,
     };
 
-    let ipc_service = weld_sway_ipc::PreparedIpcService::bind()?;
-    let (launcher, launch_requests) = weld_core::runtime::launch::launch_channel()?;
-    let (drag, drag_requests) = weld_core::runtime::drag::drag_channel()?;
-    let mut app = WeldApp::builder()
-        .launch_requests(launch_requests)
-        .drag_requests(drag_requests)
-        .client_environment(vec![
-            (
-                "SWAYSOCK".into(),
-                ipc_service.socket_path().into_os_string(),
-            ),
-            ("I3SOCK".into(), ipc_service.socket_path().into_os_string()),
-        ])
-        .xwayland(arguments.xwayland)
-        .backend(backend.into())
-        .launch(arguments.client)
-        .screenshot(arguments.screenshot)
-        .remote_debug(arguments.remote_debug)
-        .scale(arguments.scale)
-        .output_settings(configuration.output_settings())
-        .socket_name(arguments.wayland_socket)
-        .keyboard_repeat_mode(arguments.keyboard_repeat_mode.map(Into::into))
-        .build()?;
     let access_wake = app.policy_wake()?;
     let access = weld_access::AccessAuthority::new(move || {
         if let Err(error) = access_wake.notify() {
