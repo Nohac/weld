@@ -206,6 +206,18 @@ impl ClientRuntimeWakeSource {
         }
     }
 
+    /// Run host-local cleanup on this descriptor's wake, even after the
+    /// submitting adapter or session has gone away.
+    pub fn on_wake(mut self, cleanup: impl Fn() + 'static) -> Self {
+        let prepare = self.prepare;
+        self.prepare = Box::new(move || {
+            prepare()?;
+            cleanup();
+            Ok(())
+        });
+        self
+    }
+
     fn prepare(&self) -> io::Result<()> {
         (self.prepare)()
     }

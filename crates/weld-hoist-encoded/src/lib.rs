@@ -56,7 +56,7 @@ pub use codec::{
     EncodeBackend, EncodeCompletion, EncodeInput, EncodeRequest, PreparedEncodeInput, SubmitError,
 };
 #[cfg(feature = "vaapi")]
-pub use codec::{decode_backend, encode_backend};
+pub use codec::{EncoderHost, decode_backend, encode_backend};
 pub use state::{
     EncodedDestinationPort, EncodedDestinationTransport, EncodedSourceOptions, EncodedSourcePort,
     EncodedSourceTransport, ReceiveBudget, SendStatus, SourceTransportPacket,

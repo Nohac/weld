@@ -23,4 +23,4 @@ pub use probe::{
 };
 pub use weld_media::WorkerSubmitError as VaapiWorkerSubmitError;
 pub use weld_vaapi::{VaapiDevice, VaapiDmabuf, VaapiDmabufObject, VaapiDmabufPlane, VppConverter};
-pub use worker::{VaapiEncodeCompletion, VaapiEncodeInput, VaapiEncodeRequest, VaapiEncodeWorker};
+pub use worker::{Encoder, VaapiEncodeInput, VaapiEncodeRequest};

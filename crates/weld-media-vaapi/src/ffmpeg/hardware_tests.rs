@@ -45,7 +45,7 @@ fn ffmpeg_upload_decode_mapping_preserves_pixels_modifiers_and_lifetimes() -> Re
             let pts = 1_000_000 + sequence as u64 * 16_667;
             let packet = encoder.encode_bgra(width, height, pixels.clone(), pts)?;
             assert_eq!(packet.timestamp_micros, pts);
-            let pending = decoder.submit(&packet.payload, pts)?;
+            let pending = decoder.submit(packet.bytes()?, pts)?;
             let frame = pending.finish(width, height, &[0], &vpp)?;
             assert_eq!(frame.timestamp_micros, pts);
             assert_eq!((frame.dmabuf.width, frame.dmabuf.height), (width, height));
@@ -60,7 +60,7 @@ fn ffmpeg_upload_decode_mapping_preserves_pixels_modifiers_and_lifetimes() -> Re
             assert!(frame.coded_width >= width && frame.coded_height >= height);
             let uploaded = vpp.upload_bgra(width, height, &pixels)?;
             let reference = reference_encoder.encode(uploaded, pts)?;
-            let reference = reference_decoder.submit(&reference.payload, pts)?.finish(
+            let reference = reference_decoder.submit(reference.bytes()?, pts)?.finish(
                 width,
                 height,
                 &[0],

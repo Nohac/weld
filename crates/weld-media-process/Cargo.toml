@@ -24,3 +24,7 @@ weld-system.workspace = true
 [[test]]
 name = "supervisor"
 harness = false
+
+[[test]]
+name = "hardware"
+harness = false

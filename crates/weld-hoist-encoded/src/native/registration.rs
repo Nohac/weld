@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    EncodeBackend, SharedBitrateBudget, decode_backend, encode_backend,
+    EncodeBackend, EncoderHost, SharedBitrateBudget, decode_backend, encode_backend,
     native::DecodedDmabufPublisher,
 };
 use anyhow::Result;
@@ -62,16 +62,12 @@ pub fn source_registration<T: SourceConnection>(
 fn source_backend(
     options: &SourceRegistrationOptions<'_>,
 ) -> Result<(Box<dyn EncodeBackend>, ClientRuntimeWakeSource)> {
-    let (notifier, wake) = client_runtime_notifier()?;
+    let (host, wake) = EncoderHost::new()?;
     let backend = encode_backend(
         options.capabilities.render_node.clone(),
         options.codec,
         options.dump_directory.clone(),
-        move || {
-            if let Err(error) = notifier.notify() {
-                tracing::error!(%error, "could not wake Weld for encoded output");
-            }
-        },
+        host,
     )?;
     Ok((backend, wake))
 }

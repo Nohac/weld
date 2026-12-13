@@ -73,7 +73,8 @@ pub(crate) fn install(
     access: weld_access::AccessAuthority,
 ) -> Result<ControlService> {
     let policy = app.policy_wake()?;
-    let (media, wake) = weld_core::host::client_runtime_notifier()?;
+    let (encoders, wake) = weld_hoist_encoded::EncoderHost::new()?;
+    let media = encoders.notifier();
     let thumbnail_requested = Arc::new(AtomicBool::new(false));
     let sessions = SourceSessions::new(
         {
@@ -109,19 +110,13 @@ pub(crate) fn install(
         weld_core::WAYLAND_CLIENT_SOURCE,
         budget,
         {
-            let media = media.clone();
             move |codec| {
                 let render_node = capabilities
                     .as_ref()
                     .context("host GPU cannot encode a remote application")?
                     .render_node
                     .clone();
-                let notifier = media.clone();
-                weld_hoist_encoded::encode_backend(render_node, codec, None, move || {
-                    if let Err(error) = notifier.notify() {
-                        tracing::warn!(%error, "could not wake desktop encoder");
-                    }
-                })
+                weld_hoist_encoded::encode_backend(render_node, codec, None, encoders.clone())
             }
         },
     );

@@ -88,7 +88,7 @@ impl VaapiEncoderSettings {
         )
     }
 
-    fn try_new_millihertz(
+    pub fn try_new_millihertz(
         codec: VideoCodec,
         bitrate_bits: u64,
         frame_rate_millihertz: u32,
@@ -140,6 +140,10 @@ impl VaapiEncoderSettings {
         )
     }
 
+    pub const fn keyframe_interval(self) -> u32 {
+        self.keyframe_interval
+    }
+
     fn frame_rate(self) -> Result<ffi::AVRational> {
         let mut numerator = self.frame_rate_millihertz;
         let mut denominator = 1000;
@@ -164,10 +168,17 @@ impl VaapiEncoderSettings {
     }
 }
 
+/// Owns the FFmpeg packet until the worker receives its shared output grant.
 pub struct EncodedPacket {
-    pub payload: Vec<u8>,
+    packet: Packet,
     pub timestamp_micros: u64,
     pub kind: EncodedFrameKind,
+}
+
+impl EncodedPacket {
+    pub fn bytes(&self) -> Result<&[u8]> {
+        self.packet.bytes()
+    }
 }
 
 pub struct FfmpegEncodeDevice {
@@ -286,20 +297,20 @@ impl FfmpegEncoder {
             self.codec.receive(&mut self.packet)? == ReceiveStatus::Packet,
             "FFmpeg VA-API encoder did not emit one packet for the submitted frame"
         );
-        let payload = self.packet.bytes()?.to_vec();
+        ensure!(!self.packet.bytes()?.is_empty(), "empty encoded packet");
         let timestamp_micros = u64::try_from(self.packet.presentation_time()?)?;
         let kind = if self.packet.is_keyframe() {
             EncodedFrameKind::Keyframe
         } else {
             EncodedFrameKind::Delta
         };
-        self.packet.clear();
+        let packet = std::mem::replace(&mut self.packet, Packet::new()?);
         ensure!(
             self.codec.receive(&mut self.packet)? == ReceiveStatus::Again,
             "one source frame produced multiple encoded packets"
         );
         Ok(EncodedPacket {
-            payload,
+            packet,
             timestamp_micros,
             kind,
         })
@@ -783,10 +794,7 @@ impl Packet {
         let packet = unsafe { &*self.0 };
         ensure!(packet.size >= 0, "FFmpeg returned a negative packet size");
         let length = usize::try_from(packet.size)?;
-        ensure!(
-            !packet.data.is_null() || length == 0,
-            "FFmpeg packet data is null"
-        );
+        ensure!(!packet.data.is_null(), "FFmpeg packet data is null");
         // SAFETY: FFmpeg owns packet.data for exactly packet.size bytes until av_packet_unref.
         Ok(unsafe { std::slice::from_raw_parts(packet.data, length) })
     }

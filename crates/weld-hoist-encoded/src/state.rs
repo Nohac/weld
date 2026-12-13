@@ -838,12 +838,17 @@ impl EncodedSourceState {
             rates.finished(application, false);
         }
         match result {
-            Ok(()) => Ok(ActiveEncode {
-                token,
-                frame,
-                retained_input_lease,
-                rate,
-            }),
+            Ok(()) => {
+                if let Some(lease) = &retained_input_lease {
+                    self.backend.retain_submitted_input(lease);
+                }
+                Ok(ActiveEncode {
+                    token,
+                    frame,
+                    retained_input_lease,
+                    rate,
+                })
+            }
             Err(SubmitError::Busy(_)) => {
                 bail!("encoder queue was busy without an in-flight source frame")
             }

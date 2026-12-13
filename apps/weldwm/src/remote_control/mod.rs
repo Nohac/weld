@@ -25,7 +25,6 @@ use weld_control::windows::{ControlAction, ControlCommand, ControlRequest, Windo
 use weld_core::{
     WAYLAND_CLIENT_SOURCE,
     dmabuf::composition::{SourceCapture, SourceCaptureTask},
-    host::{ClientRuntimeNotifier, client_runtime_notifier},
 };
 use weld_hoist::HoistedWindow;
 use weld_remote_control::{Capabilities, Capture, CaptureJob, Grant, RemoteControlClient};
@@ -72,12 +71,13 @@ struct Administration(Mutex<mpsc::Receiver<ControlRequest>>);
 
 pub(crate) fn install(app: &mut WeldApp, service: &WindowService) -> Result<()> {
     let policy = app.policy_wake()?;
-    let (native, wake) = client_runtime_notifier()?;
+    let (encoders, wake) = weld_hoist_encoded::EncoderHost::new()?;
+    let native = encoders.notifier();
     let capture = NativeCapture {
         render_node: app
             .external_dmabuf_capabilities()?
             .map(|caps| caps.render_node),
-        wake: native.clone(),
+        encoders,
         backend: None,
     };
     let (adapter, client) = weld_remote_control::registration(
@@ -665,7 +665,7 @@ fn sync_local_interaction(
 
 struct NativeCapture {
     render_node: Option<PathBuf>,
-    wake: ClientRuntimeNotifier,
+    encoders: weld_hoist_encoded::EncoderHost,
     backend: Option<SourceCapture>,
 }
 impl Capture for NativeCapture {
@@ -673,18 +673,13 @@ impl Capture for NativeCapture {
         &mut self,
         codec: weld_media::VideoCodec,
     ) -> Result<Box<dyn weld_hoist_encoded::EncodeBackend>> {
-        let wake = self.wake.clone();
         weld_hoist_encoded::encode_backend(
             self.render_node
                 .clone()
                 .context("GPU recording unavailable")?,
             codec,
             None,
-            move || {
-                if let Err(error) = wake.notify() {
-                    tracing::warn!(%error, "could not wake recording encoder");
-                }
-            },
+            self.encoders.clone(),
         )
     }
     fn begin(&mut self, frame: &ComposedBuffer) -> Result<Box<dyn CaptureJob>> {
@@ -693,7 +688,7 @@ impl Capture for NativeCapture {
                 self.render_node
                     .as_deref()
                     .context("GPU window capture unavailable")?,
-                self.wake.clone(),
+                self.encoders.notifier(),
             )?);
         }
         Ok(Box::new(NativeSnapshot(

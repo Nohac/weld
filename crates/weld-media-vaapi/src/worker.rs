@@ -1,32 +1,23 @@
-//! Bounded blocking workers around persistent VA-API codec sessions.
-
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, Receiver, SyncSender, TrySendError},
-    },
-    thread::{self, JoinHandle},
-    time::Instant,
-};
-
-use anyhow::{Context, Result, ensure};
-use weld_media::{EncodedAccessUnit, MediaFrameId, MediaStreamId, StreamGeneration};
+//! Persistent generation-scoped encoders on the media child's RPC thread.
 
 use crate::{
-    FfmpegEncodeDevice, FfmpegEncoder, VaapiDevice, VaapiDmabuf, VaapiEncodeGeometry,
-    VaapiEncoderSettings, VaapiWorkerSubmitError, VppConverter,
+    EncodedPacket, FfmpegEncodeDevice, FfmpegEncoder, VaapiDevice, VaapiDmabuf,
+    VaapiEncodeGeometry, VaapiEncoderSettings, VppConverter,
 };
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+use weld_media::{MediaFrameId, MediaStreamId, StreamGeneration};
 
-const WORK_QUEUE_CAPACITY: usize = 1;
 // The encoded tracer assigns one persistent codec stream per surface-tree layer.
 // Sixteen covers the observed Firefox and Blender trees while keeping VA context
 // ownership explicitly bounded until capability-driven budgeting exists.
 const MAX_ACTIVE_GENERATIONS: usize = 16;
 
 type GenerationKey = (MediaStreamId, StreamGeneration);
-type CompletionNotifier = Arc<dyn Fn() + Send + Sync>;
 
 /// Owned source pixels accepted by the hardware encoder worker.
 pub enum VaapiEncodeInput {
@@ -53,92 +44,6 @@ pub struct VaapiEncodeRequest {
     pub timestamp_micros: u64,
     pub settings: VaapiEncoderSettings,
     pub input: VaapiEncodeInput,
-}
-
-pub struct VaapiEncodeCompletion {
-    pub token: u64,
-    pub result: Result<EncodedAccessUnit>,
-}
-
-pub struct VaapiEncodeWorker {
-    commands: Option<SyncSender<VaapiEncodeRequest>>,
-    retirements: Arc<Mutex<HashSet<GenerationKey>>>,
-    completions: Receiver<VaapiEncodeCompletion>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl VaapiEncodeWorker {
-    pub fn spawn(
-        render_node: PathBuf,
-        dump_directory: Option<PathBuf>,
-        notify: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Self> {
-        let (command_sender, command_receiver) = mpsc::sync_channel(WORK_QUEUE_CAPACITY);
-        let (completion_sender, completions) = mpsc::channel();
-        let retirements = Arc::new(Mutex::new(HashSet::new()));
-        let worker_retirements = retirements.clone();
-        let notifier: CompletionNotifier = Arc::new(notify);
-        let thread = thread::Builder::new()
-            .name("weld-vaapi-encode".to_owned())
-            .spawn(move || {
-                encode_worker_loop(
-                    render_node,
-                    command_receiver,
-                    completion_sender,
-                    notifier,
-                    worker_retirements,
-                    dump_directory,
-                );
-            })
-            .context("could not spawn VA-API encoder worker")?;
-        Ok(Self {
-            commands: Some(command_sender),
-            retirements,
-            completions,
-            thread: Some(thread),
-        })
-    }
-
-    pub fn try_encode(
-        &self,
-        request: VaapiEncodeRequest,
-    ) -> Result<(), VaapiWorkerSubmitError<VaapiEncodeRequest>> {
-        let Some(commands) = &self.commands else {
-            return Err(VaapiWorkerSubmitError::Stopped(Box::new(request)));
-        };
-        match commands.try_send(request) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(request)) => {
-                Err(VaapiWorkerSubmitError::Busy(Box::new(request)))
-            }
-            Err(TrySendError::Disconnected(request)) => {
-                Err(VaapiWorkerSubmitError::Stopped(Box::new(request)))
-            }
-        }
-    }
-
-    pub fn try_retire(&self, stream: MediaStreamId, generation: StreamGeneration) -> bool {
-        self.retirements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((stream, generation));
-        self.commands.is_some()
-    }
-
-    pub fn drain(&self) -> impl Iterator<Item = VaapiEncodeCompletion> + '_ {
-        self.completions.try_iter()
-    }
-}
-
-impl Drop for VaapiEncodeWorker {
-    fn drop(&mut self) {
-        self.commands.take();
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            tracing::error!("VA-API encoder worker panicked");
-        }
-    }
 }
 
 struct EncoderSession {
@@ -174,74 +79,61 @@ impl EncodeGeometryCache {
     }
 }
 
-fn encode_worker_loop(
-    render_node: PathBuf,
-    commands: Receiver<VaapiEncodeRequest>,
-    completions: mpsc::Sender<VaapiEncodeCompletion>,
-    notify: CompletionNotifier,
-    retirements: Arc<Mutex<HashSet<GenerationKey>>>,
+pub struct Encoder {
+    sessions: HashMap<GenerationKey, EncoderSession>,
+    geometries: EncodeGeometryCache,
+    vpp: Option<VppConverter>,
+    ffmpeg_device: FfmpegEncodeDevice,
+    device: VaapiDevice,
     dump_directory: Option<PathBuf>,
-) {
-    let runtime = VaapiDevice::open(&render_node).and_then(|device| {
+}
+
+impl Encoder {
+    pub fn open(render_node: &Path, dump_directory: Option<PathBuf>) -> Result<Self> {
+        let device = VaapiDevice::open(render_node)?;
         let vpp = dump_directory
             .as_ref()
             .map(|_| device.vpp_converter())
             .transpose()?;
-        let ffmpeg = FfmpegEncodeDevice::open(&render_node)?;
-        Ok((device, vpp, ffmpeg))
-    });
-    let mut sessions = HashMap::<GenerationKey, EncoderSession>::new();
-    let mut geometries = EncodeGeometryCache::default();
-    while let Ok(request) = commands.recv() {
-        apply_retirements(&retirements, &mut sessions);
-        let token = request.token;
-        let result = runtime
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
-            .and_then(|(device, vpp, ffmpeg_device)| {
-                encode_one(
-                    device,
-                    vpp.as_ref(),
-                    ffmpeg_device,
-                    &mut geometries,
-                    &mut sessions,
-                    request,
-                    dump_directory.as_deref(),
-                )
-            });
-        if completions
-            .send(VaapiEncodeCompletion { token, result })
-            .is_err()
-        {
-            break;
-        }
-        notify();
+        Ok(Self {
+            sessions: HashMap::new(),
+            geometries: EncodeGeometryCache::default(),
+            vpp,
+            ffmpeg_device: FfmpegEncodeDevice::open(render_node)?,
+            device,
+            dump_directory,
+        })
     }
-}
 
-fn encode_one(
-    device: &VaapiDevice,
-    vpp: Option<&VppConverter>,
-    ffmpeg_device: &FfmpegEncodeDevice,
-    geometries: &mut EncodeGeometryCache,
-    sessions: &mut HashMap<GenerationKey, EncoderSession>,
-    request: VaapiEncodeRequest,
-    dump_directory: Option<&std::path::Path>,
-) -> Result<EncodedAccessUnit> {
-    let key = (request.frame.stream, request.frame.generation);
-    let (visible_width, visible_height) = request.input.extent();
-    let visible_size = (visible_width, visible_height);
-    if reserve_generation(sessions, key, "VA-API encoder layer-stream limit reached")? {
-        let geometry = geometries.get(device, request.settings.codec())?;
-        let coded_size = geometry.coded_extent(visible_width, visible_height)?;
-        let encoder = FfmpegEncoder::new(
-            request.settings,
-            geometry,
+    pub fn retire(&mut self, stream: MediaStreamId, generation: StreamGeneration) {
+        self.sessions.remove(&(stream, generation));
+    }
+
+    pub fn encode(&mut self, request: VaapiEncodeRequest) -> Result<EncodedPacket> {
+        let Self {
+            sessions,
+            geometries,
+            device,
             ffmpeg_device,
-            visible_width,
-            visible_height,
-        )?;
-        tracing::info!(target: "weld_media_diag",
+            vpp,
+            dump_directory,
+        } = self;
+        let dump_directory = dump_directory.as_deref();
+        let vpp = vpp.as_ref();
+        let key = (request.frame.stream, request.frame.generation);
+        let (visible_width, visible_height) = request.input.extent();
+        let visible_size = (visible_width, visible_height);
+        if reserve_generation(sessions, key, "VA-API encoder layer-stream limit reached")? {
+            let geometry = geometries.get(device, request.settings.codec())?;
+            let coded_size = geometry.coded_extent(visible_width, visible_height)?;
+            let encoder = FfmpegEncoder::new(
+                request.settings,
+                geometry,
+                ffmpeg_device,
+                visible_width,
+                visible_height,
+            )?;
+            tracing::info!(target: "weld_media_diag",
             stream = request.frame.stream.raw(),
             generation = request.frame.generation.raw(),
             codec = ?request.settings.codec(),
@@ -249,89 +141,82 @@ fn encode_one(
             bitrate_bits = request.settings.bitrate_bits(),
             visible_width, visible_height,
             "opened VA-API encoder generation");
-        sessions.insert(
-            key,
-            EncoderSession {
-                encoder,
-                visible_size,
-                coded_size,
-                settings: request.settings,
-            },
-        );
-    }
-    let active_sessions = sessions.len();
-    let result = {
-        let session = sessions
-            .get_mut(&key)
-            .context("VA-API encoder session disappeared")?;
-        ensure!(
-            session.visible_size == visible_size && session.settings == request.settings,
-            "encoded stream generation configuration changed without retirement"
-        );
-        if should_dump_stages(request.frame)
-            && let Some(directory) = dump_directory
-            && let Some(vpp) = vpp
+            sessions.insert(
+                key,
+                EncoderSession {
+                    encoder,
+                    visible_size,
+                    coded_size,
+                    settings: request.settings,
+                },
+            );
+        }
+        let active_sessions = sessions.len();
         {
-            let dumped = match &request.input {
+            let session = sessions
+                .get_mut(&key)
+                .context("VA-API encoder session disappeared")?;
+            ensure!(
+                session.visible_size == visible_size && session.settings == request.settings,
+                "encoded stream generation configuration changed without retirement"
+            );
+            if should_dump_stages(request.frame)
+                && let Some(directory) = dump_directory
+                && let Some(vpp) = vpp
+            {
+                let dumped = match &request.input {
+                    VaapiEncodeInput::Dmabuf(input) => {
+                        dump_encode_source(vpp, directory, request.frame, input, visible_size)
+                    }
+                    VaapiEncodeInput::PackedBgra {
+                        width,
+                        height,
+                        pixels,
+                    } => vpp.upload_bgra(*width, *height, pixels).and_then(|input| {
+                        dump_encode_source(vpp, directory, request.frame, &input, visible_size)
+                    }),
+                };
+                if let Err(error) = dumped {
+                    tracing::warn!(%error, frame = ?request.frame, "could not record VA-API encode stages");
+                }
+            }
+            let started_at = Instant::now();
+            let packet = match request.input {
                 VaapiEncodeInput::Dmabuf(input) => {
-                    dump_encode_source(vpp, directory, request.frame, input, visible_size)
+                    session.encoder.encode(input, request.timestamp_micros)?
                 }
                 VaapiEncodeInput::PackedBgra {
                     width,
                     height,
                     pixels,
-                } => vpp.upload_bgra(*width, *height, pixels).and_then(|input| {
-                    dump_encode_source(vpp, directory, request.frame, &input, visible_size)
-                }),
+                } => {
+                    session
+                        .encoder
+                        .encode_bgra(width, height, pixels, request.timestamp_micros)?
+                }
             };
-            if let Err(error) = dumped {
-                tracing::warn!(%error, frame = ?request.frame, "could not record VA-API encode stages");
-            }
+            tracing::trace!(
+                stream = request.frame.stream.raw(),
+                generation = request.frame.generation.raw(),
+                sequence = request.frame.sequence,
+                codec = ?request.settings.codec(),
+                visible_width,
+                visible_height,
+                coded_width = session.coded_size.0,
+                coded_height = session.coded_size.1,
+                bitrate_bits = request.settings.bitrate_bits(),
+                active_sessions,
+                payload_bytes = packet.bytes()?.len(),
+                encode_micros = started_at.elapsed().as_micros(),
+                "encoded VA-API frame"
+            );
+            ensure!(
+                packet.timestamp_micros == request.timestamp_micros,
+                "FFmpeg encoder changed the submitted frame timestamp"
+            );
+            Ok(packet)
         }
-        let started_at = Instant::now();
-        let packet = match request.input {
-            VaapiEncodeInput::Dmabuf(input) => {
-                session.encoder.encode(input, request.timestamp_micros)?
-            }
-            VaapiEncodeInput::PackedBgra {
-                width,
-                height,
-                pixels,
-            } => session
-                .encoder
-                .encode_bgra(width, height, pixels, request.timestamp_micros)?,
-        };
-        tracing::trace!(
-            stream = request.frame.stream.raw(),
-            generation = request.frame.generation.raw(),
-            sequence = request.frame.sequence,
-            codec = ?request.settings.codec(),
-            visible_width,
-            visible_height,
-            coded_width = session.coded_size.0,
-            coded_height = session.coded_size.1,
-            bitrate_bits = request.settings.bitrate_bits(),
-            active_sessions,
-            payload_bytes = packet.payload.len(),
-            encode_micros = started_at.elapsed().as_micros(),
-            "encoded VA-API frame"
-        );
-        ensure!(
-            packet.timestamp_micros == request.timestamp_micros,
-            "FFmpeg encoder changed the submitted frame timestamp"
-        );
-        Ok(EncodedAccessUnit {
-            frame: request.frame,
-            codec: request.settings.codec(),
-            kind: packet.kind,
-            timestamp_micros: packet.timestamp_micros,
-            payload: packet.payload.into(),
-        })
-    };
-    if result.is_err() {
-        sessions.remove(&key);
     }
-    result
 }
 
 fn should_dump_stages(frame: MediaFrameId) -> bool {
@@ -366,18 +251,6 @@ fn dump_encode_source(
         &directory.join(format!("{stem}-source.ppm")),
     )?;
     Ok(())
-}
-
-fn apply_retirements<T>(
-    retirements: &Mutex<HashSet<GenerationKey>>,
-    sessions: &mut HashMap<GenerationKey, T>,
-) {
-    let mut retirements = retirements
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for key in retirements.drain() {
-        sessions.remove(&key);
-    }
 }
 
 fn reserve_generation<T>(

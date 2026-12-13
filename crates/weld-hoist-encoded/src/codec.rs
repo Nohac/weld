@@ -96,6 +96,9 @@ pub trait EncodeBackend {
         None
     }
     fn try_submit(&mut self, request: EncodeRequest) -> Result<(), SubmitError<EncodeRequest>>;
+    /// Preserve borrowed input through asynchronous shutdown when an active
+    /// batch is cancelled or its backend exits before GPU completion.
+    fn retain_submitted_input(&mut self, _lease: &ClientBufferLease) {}
     fn drain(&mut self) -> Vec<EncodeCompletion>;
     fn retire(&mut self, stream: MediaStreamId, generation: StreamGeneration) -> Result<()>;
 }
@@ -149,11 +152,14 @@ mod vaapi {
     use anyhow::{Context, Result, ensure};
     use weld_core::dmabuf::composition::SourceCompositor;
     use weld_core::dmabuf::{ExternalDmabuf, ExternalDmabufCapabilities, ExternalDmabufPlane};
+    use weld_core::host::{
+        ClientRuntimeNotifier, ClientRuntimeWakeSource, client_runtime_notifier,
+    };
     use weld_media::{MediaStreamId, StreamGeneration, VideoCodec};
+    use weld_media_process::{EncoderWorker, ReadComplete};
     use weld_media_vaapi::{
         VaapiDecodeRequest, VaapiDecodeWorker, VaapiDmabuf, VaapiDmabufObject, VaapiDmabufPlane,
-        VaapiEncodeInput, VaapiEncodeRequest, VaapiEncodeWorker, VaapiEncoderSettings,
-        VaapiWorkerSubmitError,
+        VaapiEncodeInput, VaapiEncodeRequest, VaapiEncoderSettings, VaapiWorkerSubmitError,
     };
 
     use weld_client::{ClientBufferLease, ComposedBuffer, PresentationRate};
@@ -174,20 +180,61 @@ mod vaapi {
     const DEFAULT_KEYFRAME_INTERVAL: u32 = 32;
     const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
+    /// The host wake source outlives per-session backends. The supervisor
+    /// signals each read only after successful encode or post-exit fence drain.
+    #[derive(Clone)]
+    pub struct EncoderHost {
+        wake: ClientRuntimeNotifier,
+        inputs: Rc<RefCell<Vec<(ReadComplete, ClientBufferLease)>>>,
+    }
+
+    impl EncoderHost {
+        pub fn new() -> Result<(Self, ClientRuntimeWakeSource)> {
+            let (wake, source) = client_runtime_notifier()?;
+            let host = Self {
+                wake,
+                inputs: Rc::default(),
+            };
+            let inputs = host.inputs.clone();
+            Ok((
+                host,
+                source.on_wake(move || {
+                    inputs.borrow_mut().retain(|(read, _)| !read.ready());
+                }),
+            ))
+        }
+
+        pub fn notifier(&self) -> ClientRuntimeNotifier {
+            self.wake.clone()
+        }
+    }
+
     pub fn encode_backend(
         render_node: PathBuf,
         codec: VideoCodec,
         dump_directory: Option<PathBuf>,
-        notify: impl Fn() + Send + Sync + 'static,
+        host: EncoderHost,
     ) -> Result<Box<dyn EncodeBackend>> {
         let settings = encoder_settings(codec)?;
         // This control surface permits lowering and restoring the validated
         // startup rate, not discovering a device's maximum operating rate.
         let limits = encoder_bitrate_limits(settings)?;
+        let wake = host.notifier();
         Ok(Box::new(VaapiEncoder {
             composition: RefCell::new(None),
             render_node: render_node.clone(),
-            worker: VaapiEncodeWorker::spawn(render_node, dump_directory, notify)?,
+            worker: EncoderWorker::spawn(
+                render_node,
+                dump_directory,
+                settings.bitrate_bits(),
+                move || {
+                    if let Err(error) = wake.notify() {
+                        tracing::warn!(%error,"could not wake host for encoder");
+                    }
+                },
+            )?,
+            host,
+            read: None,
             settings,
             limits,
         }))
@@ -217,7 +264,9 @@ mod vaapi {
     struct VaapiEncoder {
         composition: RefCell<Option<SourceCompositor>>,
         render_node: PathBuf,
-        worker: VaapiEncodeWorker,
+        worker: EncoderWorker,
+        host: EncoderHost,
+        read: Option<ReadComplete>,
         settings: VaapiEncoderSettings,
         limits: EncoderBitrateLimits,
     }
@@ -309,7 +358,10 @@ mod vaapi {
                 input,
             };
             match self.worker.try_encode(request) {
-                Ok(()) => Ok(()),
+                Ok(read) => {
+                    self.read = Some(read);
+                    Ok(())
+                }
                 Err(VaapiWorkerSubmitError::Busy(request)) => {
                     let request =
                         from_vaapi_encode_request(*request, bitrate_bits_per_second, frame_rate)
@@ -326,6 +378,14 @@ mod vaapi {
             }
         }
 
+        fn retain_submitted_input(&mut self, lease: &ClientBufferLease) {
+            if let Some(read) = self.read.take()
+                && !read.ready()
+            {
+                self.host.inputs.borrow_mut().push((read, lease.clone()));
+            }
+        }
+
         fn drain(&mut self) -> Vec<EncodeCompletion> {
             self.worker
                 .drain()
@@ -337,10 +397,7 @@ mod vaapi {
         }
 
         fn retire(&mut self, stream: MediaStreamId, generation: StreamGeneration) -> Result<()> {
-            ensure!(
-                self.worker.try_retire(stream, generation),
-                "VA-API encoder worker stopped before retirement"
-            );
+            self.worker.retire(stream, generation);
             Ok(())
         }
     }
@@ -525,4 +582,4 @@ mod vaapi {
 }
 
 #[cfg(feature = "vaapi")]
-pub use vaapi::{decode_backend, encode_backend};
+pub use vaapi::{EncoderHost, decode_backend, encode_backend};

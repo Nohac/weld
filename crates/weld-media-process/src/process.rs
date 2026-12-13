@@ -11,6 +11,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +33,7 @@ use weld_media::VideoCodec;
 use weld_media_vaapi::probe_vaapi_device;
 use weld_system::{DescriptorReservation, packet};
 
+use crate::encode::Encoding;
 use crate::wire::{Capabilities, Media, MediaClient, Operation, Reply};
 
 const WORKER_ARG: &str = "--internal-media-worker";
@@ -77,7 +79,11 @@ pub fn dispatch(inspector: Inspector) -> Result<bool> {
     let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     stream.set_nonblocking(true)?;
     let socket = io::stdout().as_fd().try_clone_to_owned()?;
-    let service = Server(Rc::new(RefCell::new(State { socket, inspector })));
+    let service = Server(Rc::new(RefCell::new(State {
+        socket,
+        inspector,
+        encoder: Encoding::default(),
+    })));
     runtime()?.block_on(async {
         let stream = tokio::net::UnixStream::from_std(stream)?;
         let framed = LengthDelimitedCodec::builder()
@@ -98,6 +104,7 @@ struct Server(Rc<RefCell<State>>);
 struct State {
     socket: OwnedFd,
     inspector: Inspector,
+    encoder: Encoding,
 }
 
 impl Media for Server {
@@ -126,6 +133,9 @@ impl State {
         incoming: Vec<OwnedFd>,
     ) -> Result<(Reply, Vec<OwnedFd>)> {
         match operation {
+            Operation::OpenEncoder(node, dump) => Ok((self.encoder.open(node, dump)?, vec![])),
+            Operation::Encode(frame) => Ok((self.encoder.encode(frame, incoming)?, vec![])),
+            Operation::Publish(grant) => Ok((self.encoder.publish(grant, incoming)?, vec![])),
             Operation::Probe(path) => {
                 ensure!(incoming.is_empty(), "unexpected probe descriptors");
                 let media = probe_vaapi_device(&path)?;
@@ -228,6 +238,18 @@ impl Worker {
         descriptors: Vec<OwnedFd>,
     ) -> Result<(Reply, Vec<OwnedFd>)> {
         self.exchange(operation, descriptors, JOB_TIMEOUT, &|| Ok(()))
+    }
+
+    pub(crate) fn cancellable(
+        &mut self,
+        operation: Operation,
+        descriptors: Vec<OwnedFd>,
+        stop: &AtomicBool,
+    ) -> Result<(Reply, Vec<OwnedFd>)> {
+        self.exchange(operation, descriptors, JOB_TIMEOUT, &|| {
+            ensure!(!stop.load(Ordering::Acquire), "media session cancelled");
+            Ok(())
+        })
     }
 
     fn exchange(
