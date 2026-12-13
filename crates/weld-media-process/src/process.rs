@@ -11,7 +11,10 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -19,8 +22,11 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use rustix::{
+    event::{PollFd, PollFlags, poll},
+    io::Errno,
+    net::sockopt::{socket_peercred, socket_type},
     net::{AddressFamily, SocketFlags, SocketType, socketpair},
-    process::{Signal, set_parent_process_death_signal},
+    process::{Pid, PidfdFlags, Signal, getppid, pidfd_open, set_parent_process_death_signal},
 };
 use tarpc::{
     client, context,
@@ -29,6 +35,7 @@ use tarpc::{
 use tokio::runtime::{Builder, Runtime};
 use tokio_serde::formats::MessagePack;
 use tokio_util::codec::LengthDelimitedCodec;
+use tracing_subscriber::EnvFilter;
 use weld_media::VideoCodec;
 use weld_media_vaapi::probe_vaapi_device;
 use weld_system::{DescriptorReservation, packet};
@@ -78,8 +85,22 @@ pub fn dispatch(inspector: Inspector) -> Result<bool> {
     ensure!(env::args_os().len() == 2, "unexpected worker arguments");
     set_parent_process_death_signal(Some(Signal::KILL))?;
     let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    stream.set_nonblocking(true)?;
     let socket = io::stdout().as_fd().try_clone_to_owned()?;
+    let parent = getppid().context("media parent exited during startup")?;
+    ensure!(
+        socket_type(&stream)? == SocketType::STREAM
+            && socket_type(&socket)? == SocketType::SEQPACKET
+            && socket_peercred(&stream)?.pid == parent
+            && socket_peercred(&socket)?.pid == parent,
+        "expected private media channels from the parent"
+    );
+    // Stdout is the descriptor channel. Worker diagnostics belong on stderr.
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("initializing media worker logging: {error}"))?;
+    stream.set_nonblocking(true)?;
     let service = Server(Rc::new(RefCell::new(State {
         socket,
         inspector,
@@ -174,6 +195,32 @@ impl State {
                 Ok((Reply::Inspected, vec![result.into()]))
             }
         }
+    }
+}
+
+/// Codec threads sleep waiting for input when idle. Watch the kernel process
+/// handle independently so a dead child wakes the adapter even for a static
+/// window. Reaping remains exclusively with the supervisor that owns Worker.
+#[derive(Clone, Default)]
+pub(crate) struct ExitWatch(Arc<AtomicBool>);
+
+impl ExitWatch {
+    pub(crate) fn watch(&self, worker: &Worker, notify: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+        let pidfd = pidfd_open(Pid::from_child(&worker.child), PidfdFlags::empty())?;
+        let exited = self.0.clone();
+        thread::Builder::new()
+            .name("weld-media-exit".into())
+            .spawn(move || {
+                let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+                while let Err(Errno::INTR) = poll(&mut fds, None) {}
+                exited.store(true, Ordering::Release);
+                notify();
+            })?;
+        Ok(())
+    }
+
+    pub(crate) fn exited(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -273,7 +320,8 @@ impl Worker {
             .serial
             .checked_add(1)
             .context("worker serial exhausted")?;
-        send(&self.socket, self.serial, &descriptors)?;
+        send(&self.socket, self.serial, &descriptors)
+            .with_context(|| format!("sending descriptors to media worker {}", self.child.id()))?;
         let mut ctx = context::current();
         ctx.deadline = Instant::now() + timeout;
         let response = self.runtime.block_on(async {

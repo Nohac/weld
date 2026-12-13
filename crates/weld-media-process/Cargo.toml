@@ -6,7 +6,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
 futures-util = "0.3"
 libc.workspace = true
 rustix = { workspace = true, features = ["fs"] }
@@ -16,6 +15,7 @@ tokio = { workspace = true, features = ["macros"] }
 tokio-serde = { version = "0.9", features = ["messagepack"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 weld-media = { workspace = true, features = ["decode", "serde"] }
 weld-media-shm.workspace = true
 weld-media-vaapi.workspace = true

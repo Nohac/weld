@@ -25,7 +25,7 @@ use weld_media_vaapi::{
 
 use crate::{
     buffer::{Layout, sealed},
-    process::Worker,
+    process::{ExitWatch, Worker},
     wire::{Operation, Reply},
 };
 
@@ -193,6 +193,7 @@ impl DecodeProcessor for Lane {
 /// Nonblocking destination adapter. Child teardown stays on the pool threads.
 pub struct DecoderWorker {
     pool: DecodePool<Lane>,
+    exit: ExitWatch,
     stop: Arc<AtomicBool>,
 }
 
@@ -201,12 +202,20 @@ impl DecoderWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
         let limits = DecodePoolLimits::default();
+        let exit = ExitWatch::default();
+        let watch = exit.clone();
+        let notify = Arc::new(notify);
+        let wake = notify.clone();
         let pool = DecodePool::new(
             limits,
-            move || Lane::open(node.clone(), limits.depth(), cancelled.clone()),
-            notify,
+            move || {
+                let lane = Lane::open(node.clone(), limits.depth(), cancelled.clone())?;
+                watch.watch(&lane.worker, wake.clone())?;
+                Ok(lane)
+            },
+            move || notify(),
         );
-        Self { pool, stop }
+        Self { pool, stop, exit }
     }
     pub fn try_decode(
         &mut self,
@@ -215,7 +224,11 @@ impl DecoderWorker {
         self.pool.try_decode(request)
     }
     pub fn drain(&mut self) -> (Vec<VaapiDecodeCompletion>, Option<anyhow::Error>) {
-        self.pool.drain()
+        let (outputs, mut failure) = self.pool.drain();
+        if self.exit.exited() && failure.is_none() {
+            failure = Some(anyhow::anyhow!("decoder child exited"));
+        }
+        (outputs, failure)
     }
     pub fn retire(&mut self, stream: MediaStreamId, generation: StreamGeneration) -> Result<()> {
         self.pool.retire(stream, generation)

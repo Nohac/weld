@@ -15,19 +15,22 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+};
 use serde::{Deserialize, Serialize};
 use weld_media::{
     EncodedAccessUnit, MediaFrameId, MediaStreamId, StreamGeneration, VideoCodec, WorkerSubmitError,
 };
-use weld_media_shm::OutputPool;
+use weld_media_shm::{OutputPool, Reservation};
 use weld_media_vaapi::{
     EncodedPacket, Encoder, VaapiEncodeInput, VaapiEncodeRequest, VaapiEncoderSettings,
 };
 
 use crate::{
     buffer::{Imports, Input, Registry},
-    process::Worker,
+    process::{ExitWatch, Worker},
     wire::{Operation, Reply},
 };
 
@@ -126,7 +129,10 @@ impl Encoding {
 }
 
 struct Session {
+    // Drop order is significant. After an interrupted publication, reap the
+    // only possible writer before releasing the outstanding reservation.
     worker: Worker,
+    writing: Option<Reservation>,
     registry: Registry,
     pool: OutputPool,
     registered: Option<u64>,
@@ -146,6 +152,7 @@ impl Session {
         let pool = OutputPool::new(bitrate, STORAGE_BUDGET, move || supervisor.unpark())?;
         Ok(Self {
             worker,
+            writing: None,
             registry: Registry::default(),
             pool,
             registered: None,
@@ -205,11 +212,12 @@ impl Session {
             offset: reservation.range().start as u64,
             length,
         };
+        self.writing = Some(reservation);
         let (reply, _) = self
             .worker
             .cancellable(Operation::Publish(grant), descriptors, stop)?;
         ensure!(
-            matches!(reply,Reply::Published(id) if id==token),
+            matches!(reply, Reply::Published(id) if id == token),
             "unexpected publication response"
         );
         self.registered = Some(generation);
@@ -218,7 +226,11 @@ impl Session {
             codec: request.settings.codec(),
             kind,
             timestamp_micros: request.timestamp_micros,
-            payload: reservation.publish(),
+            payload: self
+                .writing
+                .take()
+                .context("missing output grant")?
+                .publish(),
         })
     }
 }
@@ -233,6 +245,23 @@ impl ReadComplete {
     }
     fn signal(&self) {
         self.0.store(true, Ordering::Release);
+    }
+}
+
+fn input_idle(fd: &OwnedFd, deadline: Instant) -> Result<()> {
+    let mut fds = [PollFd::new(fd, PollFlags::OUT)];
+    loop {
+        let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;
+        match poll(&mut fds, Some(&timeout)) {
+            Err(Errno::INTR) if Instant::now() < deadline => continue,
+            result => {
+                ensure!(
+                    result? > 0 && fds[0].revents().contains(PollFlags::OUT),
+                    "DMA-BUF is still busy or invalid"
+                );
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -253,6 +282,7 @@ pub struct EncoderWorker {
     stop: Arc<AtomicBool>,
     supervisor: thread::Thread,
     pending: Option<u64>,
+    exit: ExitWatch,
 }
 
 impl EncoderWorker {
@@ -269,6 +299,8 @@ impl EncoderWorker {
         let worker_retirements = retirements.clone();
         let cancelled = stop.clone();
         let wake: Wake = Arc::new(notify);
+        let exit = ExitWatch::default();
+        let watch = exit.clone();
         let supervisor = thread::Builder::new()
             .name("weld-encode-ipc".into())
             .spawn(move || {
@@ -284,7 +316,9 @@ impl EncoderWorker {
                     let mut input = None;
                     let result = (|| {
                         if let Some((node, dump)) = startup.take() {
-                            session = Some(Session::new(node, dump, bitrate)?);
+                            let started = Session::new(node, dump, bitrate)?;
+                            watch.watch(&started.worker, wake.clone())?;
+                            session = Some(started);
                         }
                         if let VaapiEncodeInput::Dmabuf(buffer) = &request.input {
                             input = Some(buffer.try_clone()?);
@@ -293,7 +327,7 @@ impl EncoderWorker {
                             .as_mut()
                             .context("missing encoder")?
                             .encode(request, retired, &cancelled)
-                    })();
+                    })().context("encoder worker failed");
                     if result.is_err() {
                         cancelled.store(true, Ordering::Release);
                         // A terminal result lets the relay reclaim immediately.
@@ -302,15 +336,10 @@ impl EncoderWorker {
                         wake();
                         drop(session.take());
                         if let Some(input) = input {
+                            let deadline = Instant::now() + Duration::from_secs(5);
                             for object in input.objects {
-                                let mut fds =
-                                    [PollFd::new(&object.file_descriptor, PollFlags::OUT)];
-                                if poll(&mut fds, None).is_err()
-                                    || !fds[0].revents().contains(PollFlags::OUT)
-                                {
-                                    tracing::error!(
-                                        "quarantining input after unresolved DMA-BUF fence"
-                                    );
+                                if let Err(error) = input_idle(&object.file_descriptor, deadline) {
+                                    tracing::error!(%error, token, "quarantining encoder input after unresolved DMA-BUF fence");
                                     return;
                                 }
                             }
@@ -336,6 +365,7 @@ impl EncoderWorker {
             stop,
             supervisor,
             pending: None,
+            exit,
         })
     }
 
@@ -364,6 +394,15 @@ impl EncoderWorker {
                 Err(WorkerSubmitError::Stopped(Box::new(job.request)))
             }
         }
+    }
+
+    /// An active request reports its own detailed RPC failure.
+    pub fn check_health(&self) -> Result<()> {
+        ensure!(
+            self.pending.is_some() || !self.exit.exited(),
+            "encoder child exited"
+        );
+        Ok(())
     }
 
     pub fn retire(&self, stream: MediaStreamId, generation: StreamGeneration) {

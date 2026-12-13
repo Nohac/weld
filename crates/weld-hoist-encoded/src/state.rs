@@ -497,7 +497,7 @@ impl EncodedSourceState {
                     message: SourceMessage::Surface(batch.event),
                 }));
         }
-        Ok(())
+        self.backend.check_health()
     }
 
     fn report_observations(

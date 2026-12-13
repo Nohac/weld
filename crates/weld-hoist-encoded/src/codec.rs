@@ -99,6 +99,10 @@ pub trait EncodeBackend {
     /// Preserve borrowed input through asynchronous shutdown when an active
     /// batch is cancelled or its backend exits before GPU completion.
     fn retain_submitted_input(&mut self, _lease: &ClientBufferLease) {}
+    /// Report an idle backend failure independently of frame completions.
+    fn check_health(&self) -> Result<()> {
+        Ok(())
+    }
     fn drain(&mut self) -> Vec<EncodeCompletion>;
     fn retire(&mut self, stream: MediaStreamId, generation: StreamGeneration) -> Result<()>;
 }
@@ -384,6 +388,10 @@ mod vaapi {
             {
                 self.host.inputs.borrow_mut().push((read, lease.clone()));
             }
+        }
+
+        fn check_health(&self) -> Result<()> {
+            self.worker.check_health()
         }
 
         fn drain(&mut self) -> Vec<EncodeCompletion> {
