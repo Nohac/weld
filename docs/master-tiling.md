@@ -705,6 +705,12 @@ resizing and fullscreen state travel together through the shared adapter and
 hoist transport. Rebuild both peers after this wire-shape change. The XR shell
 continues to own spatial window sizing and ignores desktop fullscreen intent.
 
+For mapped XDG windows, the configure carrying the new state and size answers
+the fullscreen request. Sending the previous state first can cancel a browser's
+video fullscreen transition. Weld acknowledges an already matching state
+immediately. If the presenter sends no configure, Weld replies with the current
+state after one second so a client can finish a declined request.
+
 Exclusive fullscreen here is presentation/input policy. Direct scanout and
 suspending unrelated encoded streams are separate work. Physical multi-output
 and DRM validation remain on the daily-driver checklist.

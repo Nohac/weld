@@ -245,6 +245,7 @@ pub struct ServerState {
     keyboard_repeat_mode: KeyboardRepeatMode,
     legacy_key_repeat: LegacyKeyRepeat,
     pending_resizes: PendingResizeRequests,
+    fullscreen_replies: HashMap<SurfaceId, Instant>,
     pending_surface_events: WaylandClientBridge,
     presentation_demand: PresentationDemand,
     next_presentation_id: u64,
@@ -540,6 +541,7 @@ impl ServerState {
             keyboard_repeat_mode,
             legacy_key_repeat: LegacyKeyRepeat::default(),
             pending_resizes: PendingResizeRequests::default(),
+            fullscreen_replies: HashMap::new(),
             pending_surface_events: client_bridge,
             presentation_demand: PresentationDemand::Idle,
             next_presentation_id: 1,
@@ -738,6 +740,7 @@ impl ServerState {
     }
 
     pub fn flush_clients(&mut self) {
+        self.expire_fullscreen_replies(Instant::now());
         self.drain_local_dmabuf_releases();
         self.poll_file_drag();
         self.cleanup_input_bindings();

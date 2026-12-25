@@ -168,12 +168,12 @@ impl WindowSurface {
             }
         }
     }
-    pub(super) fn flush_configure(&self) {
-        if let Self::Xdg(window) = self
-            && window.is_initial_configure_sent()
-        {
-            window.send_pending_configure();
-        }
+    /// Only a configure actually sent to the client can satisfy a pending reply.
+    pub(super) fn flush_configure(&self) -> bool {
+        let Self::Xdg(window) = self else {
+            return false;
+        };
+        window.is_initial_configure_sent() && window.send_pending_configure().is_some()
     }
     pub(super) fn stage_size(
         &self,

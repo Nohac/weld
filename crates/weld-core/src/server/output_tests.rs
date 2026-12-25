@@ -656,12 +656,20 @@ fn fullscreen_size_and_state_arrive_in_one_configure_and_restore_constraints() {
             .get_xdg_surface(&surface, &f.queue.handle(), ());
     let toplevel = xdg.get_toplevel(&f.queue.handle(), ());
     toplevel.set_max_size(400, 300);
-    toplevel.set_fullscreen(None);
     surface.commit();
     f.sync();
     let native = f.client.object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(&f.server.display_handle, surface.id().protocol_id()).expect("native surface");
     let id = f.server.toplevels.id_for_surface(&native).expect("id");
+    f.server
+        .configure_toplevel(id, Extent::new(320, 240), false, false, Default::default());
+    f.sync();
     f.observer.toplevel_configures.clear();
+    toplevel.set_fullscreen(None);
+    f.sync();
+    assert!(
+        f.observer.toplevel_configures.is_empty(),
+        "a stale windowed configure rejects video fullscreen"
+    );
     for (logical_size, resizing, fullscreen) in [
         (Extent::new(300, 200), true, false),
         (Extent::new(800, 600), true, true),
@@ -680,6 +688,8 @@ fn fullscreen_size_and_state_arrive_in_one_configure_and_restore_constraints() {
             ));
     }
     f.server.flush_pending_resizes();
+    f.server
+        .expire_fullscreen_replies(Instant::now() + Duration::from_secs(2));
     f.sync();
     assert_eq!(f.observer.toplevel_configures.len(), 1);
     let (width, height, states) = &f.observer.toplevel_configures[0];
@@ -689,17 +699,67 @@ fn fullscreen_size_and_state_arrive_in_one_configure_and_restore_constraints() {
     f.observer.toplevel_configures.clear();
     toplevel.unset_fullscreen();
     f.sync();
-    f.observer.toplevel_configures.clear();
+    assert!(
+        f.observer.toplevel_configures.is_empty(),
+        "wait for the restored size on exit"
+    );
     f.server
         .configure_toplevel(id, Extent::new(500, 400), false, false, Default::default());
+    f.server
+        .expire_fullscreen_replies(Instant::now() + Duration::from_secs(2));
     f.sync();
-    let (width, height, states) = f
-        .observer
-        .toplevel_configures
-        .last()
-        .expect("restore configure");
+    assert_eq!(f.observer.toplevel_configures.len(), 1);
+    let (width, height, states) = &f.observer.toplevel_configures[0];
     assert_eq!((*width, *height), (400, 300));
     assert!(!states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+}
+
+#[test]
+fn fullscreen_requests_get_a_reply_even_without_a_policy_resize() {
+    let mut f = Fixture::new();
+    let surface = f.surface(42);
+    let xdg =
+        f.observer
+            .shell
+            .as_ref()
+            .expect("shell")
+            .get_xdg_surface(&surface, &f.queue.handle(), ());
+    let toplevel = xdg.get_toplevel(&f.queue.handle(), ());
+    toplevel.set_fullscreen(None);
+    surface.commit();
+    f.sync();
+    assert_eq!(f.observer.toplevel_configures.len(), 1, "initial configure");
+    assert!(f.server.fullscreen_reply_timeout(Instant::now()).is_none());
+
+    f.observer.toplevel_configures.clear();
+    toplevel.unset_fullscreen();
+    f.sync();
+    assert_eq!(f.observer.toplevel_configures.len(), 1, "already windowed");
+
+    f.observer.toplevel_configures.clear();
+    toplevel.set_fullscreen(None);
+    f.sync();
+    assert!(f.observer.toplevel_configures.is_empty());
+    let now = Instant::now();
+    let wait = f
+        .server
+        .fullscreen_reply_timeout(now)
+        .expect("outstanding request");
+    f.server.expire_fullscreen_replies(now + wait);
+    f.sync();
+    assert_eq!(f.observer.toplevel_configures.len(), 1, "ignored request");
+    assert!(
+        !f.observer.toplevel_configures[0]
+            .2
+            .contains(&(xdg_toplevel::State::Fullscreen as u32))
+    );
+    assert!(f.server.fullscreen_reply_timeout(now).is_none());
+
+    toplevel.set_fullscreen(None);
+    f.sync();
+    toplevel.destroy();
+    f.sync();
+    assert!(f.server.fullscreen_reply_timeout(Instant::now()).is_none());
 }
 
 #[test]

@@ -1,6 +1,11 @@
 //! Shared native window registration, XDG lifecycle, commits and surface indexing.
 
-use std::{collections::HashMap, hash::Hash, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     output::Output,
@@ -49,6 +54,9 @@ use super::{
     },
     window::WindowSurface,
 };
+
+// Presenters that ignore fullscreen requests still owe the client a configure.
+const FULLSCREEN_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) struct ToplevelState {
     pub(super) geometry_origin: Option<(i32, i32)>,
@@ -338,12 +346,12 @@ impl ServerState {
         toplevel.surface.set_resizing(is_active)
     }
 
-    fn send_pending_toplevel_configure(&self, surface: SurfaceId, changed: bool) {
+    fn send_pending_toplevel_configure(&mut self, surface: SurfaceId, changed: bool) {
         let Some(toplevel) = self.toplevels.get(surface) else {
             return;
         };
-        if changed {
-            toplevel.surface.flush_configure();
+        if changed && toplevel.surface.flush_configure() {
+            self.fullscreen_replies.remove(&surface);
         }
     }
 
@@ -1039,17 +1047,11 @@ impl XdgShellHandler for ServerState {
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
-        self.publish_fullscreen_request(surface.wl_surface(), true);
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        self.request_xdg_fullscreen(surface, true);
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        self.publish_fullscreen_request(surface.wl_surface(), false);
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        self.request_xdg_fullscreen(surface, false);
     }
 
     fn resize_request(
@@ -1103,6 +1105,7 @@ impl ServerState {
             }
         }
         self.pending_resizes.discard(id);
+        self.fullscreen_replies.remove(&id);
         self.pending_surface_events.push_back(PendingSurfaceEvent {
             surface: id,
             kind: PendingSurfaceEventKind::Destroyed,
@@ -1111,6 +1114,55 @@ impl ServerState {
 }
 
 impl ServerState {
+    fn request_xdg_fullscreen(&mut self, surface: ToplevelSurface, enabled: bool) {
+        self.publish_fullscreen_request(surface.wl_surface(), enabled);
+        // The initial configure answers requests made before the first commit.
+        if !surface.is_initial_configure_sent() {
+            return;
+        }
+        let Some(id) = self.toplevels.id_for_surface(surface.wl_surface()) else {
+            return;
+        };
+        if self
+            .toplevels
+            .get(id)
+            .is_some_and(|state| state.fullscreen.unwrap_or(false) == enabled)
+        {
+            self.fullscreen_replies.remove(&id);
+            surface.send_configure();
+            return;
+        }
+        // A configure with the old state tells Chromium that fullscreen was
+        // denied. Let the policy's size and state change answer together.
+        // A presenter can ignore a request entirely (e.g. a background client).
+        // Bound that case and keep repeated requests from moving the deadline.
+        self.fullscreen_replies
+            .entry(id)
+            .or_insert_with(|| Instant::now() + FULLSCREEN_REPLY_TIMEOUT);
+    }
+
+    pub(crate) fn fullscreen_reply_timeout(&self, now: Instant) -> Option<Duration> {
+        self.fullscreen_replies
+            .values()
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    pub(crate) fn expire_fullscreen_replies(&mut self, now: Instant) {
+        self.fullscreen_replies.retain(|id, deadline| {
+            if *deadline > now {
+                return true;
+            }
+            if let Some(toplevel) = self.toplevels.get(*id)
+                && let WindowSurface::Xdg(surface) = &toplevel.surface
+                && surface.is_initial_configure_sent()
+            {
+                surface.send_configure();
+            }
+            false
+        });
+    }
+
     pub(super) fn publish_fullscreen_request(&mut self, surface: &WlSurface, enabled: bool) {
         if let Some(surface) = self.toplevels.id_for_surface(surface) {
             self.pending_surface_events.push_back(PendingSurfaceEvent {

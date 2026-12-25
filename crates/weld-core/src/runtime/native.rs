@@ -260,6 +260,14 @@ impl<Event: 'static> NativeRuntime<Event> {
                 timeout = timeout.min(maintenance);
             }
             timeout = adapter_dispatch_timeout(&self.state.clients, timeout, Instant::now());
+            if let Some(deadline) = self
+                .state
+                .data
+                .server
+                .fullscreen_reply_timeout(Instant::now())
+            {
+                timeout = timeout.min(deadline);
+            }
             if let Some(deadline) = self.state.data.server.file_drag_timeout(Instant::now()) {
                 timeout = timeout.min(deadline);
             }
