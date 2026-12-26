@@ -33,6 +33,8 @@ use weld_hoist_protocol::{DestinationEnvelope, DestinationMessage};
 use weld_system::DescriptorReservation;
 
 mod cursor;
+#[cfg(test)]
+mod tests;
 
 struct State {
     audio_targets: HashMap<ClientSurfaceId, weld_audio::CaptureTarget>,
@@ -101,9 +103,7 @@ impl HoistSourcePort for Port {
                         }
                         ClientSurfaceEventKind::Destroyed => {
                             state.frames.remove(&event.surface);
-                            if let Some(grant) = state.grants.get(&event.surface) {
-                                grant.permit.end();
-                            }
+                            state.input.remove(event.surface);
                         }
                         _ => {}
                     }
@@ -128,8 +128,7 @@ impl HoistSourcePort for Port {
                     state.frames.insert(event.surface, commit);
                 }
                 state.input.remove(surface);
-                state.checkpoints.remove(&surface);
-                if let Some(grant) = state.grants.remove(&surface) {
+                if let Some(grant) = state.grants.get(&surface) {
                     grant.permit.end();
                 }
             }
@@ -183,6 +182,7 @@ impl HoistSourcePort for Port {
             grant.permit.end();
         }
         state.frames.clear();
+        state.input = ViewInput::default();
         state.checkpoints.clear();
         state.views = SourceViews::new(SurfaceStreamMode::Composited);
         state.messages.clear();
@@ -354,20 +354,24 @@ impl Adapter {
     }
 
     fn retire(&mut self) {
+        // Destroyed and pending surfaces have no mapping to withdraw. Retire
+        // grants here even when Unmap won't call back into the port.
         let retired: Vec<_> = self
             .state
-            .borrow()
+            .borrow_mut()
             .grants
-            .iter()
-            .filter(|(_, grant)| !grant.permit.is_authorized())
-            .map(|(surface, _)| *surface)
+            .extract_if(|_, grant| !grant.permit.is_authorized())
+            .map(|(surface, _)| surface)
             .collect();
         for source in retired {
             self.relay.apply_command(ClientAdapterCommandEnvelope::new(
                 self.source,
                 HoistEndpointCommand::Unmap { source },
             ));
-            self.state.borrow_mut().positions.remove(&source);
+            let mut state = self.state.borrow_mut();
+            state.positions.remove(&source);
+            state.cursor_dirty.remove(&source);
+            state.checkpoints.remove(&source);
             self.held_keys.remove(&source);
             self.held_buttons.remove(&source);
             self.input_epochs.remove(&source);
@@ -1076,8 +1080,12 @@ impl ClientAdapter for Adapter {
             }
             ClientSurfaceEventKind::Destroyed => {
                 self.text_surfaces.remove(&event.surface);
-                self.state.borrow_mut().audio_targets.remove(&event.surface);
-                self.state.borrow_mut().cursors.remove(&event.surface);
+                let mut state = self.state.borrow_mut();
+                state.audio_targets.remove(&event.surface);
+                state.cursors.remove(&event.surface);
+                if let Some(grant) = state.grants.get(&event.surface) {
+                    grant.permit.end();
+                }
             }
             _ => {}
         }
