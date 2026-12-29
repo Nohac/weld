@@ -1096,6 +1096,13 @@ preserves fractional border insets. Their adjacent `.upstream` records describe
 refresh and removal criteria. Both the desktop and standalone Bevy mobile
 assembly use these patches.
 
+The compositor shares Fontique's system font cache and keeps one reference to
+each font blob used by Bevy's glyph atlases. Bevy 0.20 prunes inactive font
+sources after two frames but keys its longer-lived atlases by blob ID. Keeping
+that ID stable lets a recreated tab strip reuse the original glyph textures.
+Weld follows the fonts selected during shaping, including fallbacks, and
+releases its reference when the last atlas for that font disappears.
+
 Weld's retained UI path gates extraction and preparation on scene invalidation.
 During shell initialization it replaces Bevy's unconditional `clear_batches`
 cleanup with a conditional registration, retaining ordinary-image batches for

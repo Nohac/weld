@@ -1,6 +1,7 @@
 //! Bevy-owned compositor scene rendered into a Weld-owned wgpu texture.
 
 mod diagnostics;
+mod fonts;
 mod presentation;
 
 use std::{
@@ -39,6 +40,7 @@ use bevy::{
     },
     sprite::SpritePlugin,
     sprite_render::{SpriteAssetEvents, SpriteRenderPlugin, extract_sprite_events},
+    text::TextPlugin,
     time::TimeReceiver,
     ui::{IsDefaultUiCamera, UiScale, UiSystems},
     window::{ExitCondition, RequestRedraw, WindowPlugin},
@@ -422,6 +424,7 @@ pub(crate) fn compositor_plugins() -> PluginGroupBuilder {
     weld_presenter::presentation_plugins(DefaultPlugins.build())
         .disable::<AnimationPlugin>()
         .disable::<GizmoPlugin>()
+        .add_after::<TextPlugin>(fonts::FontAtlasSources)
         .add_before::<SpritePlugin>(TextureAtlasPlugin)
         .disable::<SpritePlugin>()
         .disable::<SpriteRenderPlugin>()
